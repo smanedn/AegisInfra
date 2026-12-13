@@ -110,9 +110,11 @@ python start.py
 - `--skip-checks` — Skip internal self-checks and `pytest` before running the live scan.
 - `--check-only` — Run auto-setup, self-checks, and `pytest` without running the live audit.
 - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
+- `--json` — Export a machine-readable `.json` report alongside the `.html` report.
 - `--no-browser` — Do not automatically open the generated HTML report in the default browser.
 - `--fix` — Interactively review and apply safe automated fixes after scanning (always prompts for confirmation).
 - `--dry-run` — Preview safe remediation commands and API calls without modifying anything.
+- `--fail-on` `SEVERITY` — Exit with code `2` if any unfixed finding meets or exceeds the given severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`).
 
 > **Tip:** After the first run creates `config.yaml`, edit it with your target IPs/CIDRs, Docker socket URL, and optional Proxmox VE API token credentials, then re-run `python start.py`.
 
@@ -133,7 +135,9 @@ python main.py [COMMAND] [OPTIONS]
   Runs all enabled audit modules and writes the report(s).
   - `--config`, `-c` `PATH` — Path to YAML config file (default: `config.yaml`).
   - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
+  - `--json` — Export a machine-readable `.json` report alongside the `.html` report.
   - `--output`, `-o` `PATH` — Override the `output_dir` defined in `config.yaml`.
+  - `--fail-on` `SEVERITY` — Exit with code `2` if any unfixed finding meets or exceeds `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`.
 
 ### Examples
 
@@ -141,11 +145,11 @@ python main.py [COMMAND] [OPTIONS]
 # Run scan with default config.yaml
 python main.py scan
 
-# Use a custom config file and export both HTML and PDF
-python main.py scan --config prod.yaml --pdf
+# Use a custom config file and export HTML, JSON, and PDF
+python main.py scan --config prod.yaml --json --pdf
 
-# Save reports to a specific directory
-python main.py scan -o /tmp/aegis-reports
+# Save reports to a specific directory and enforce a CI policy gate
+python main.py scan -o /tmp/aegis-reports --json --fail-on HIGH --non-interactive
 ```
 
 ---
@@ -196,6 +200,7 @@ proxmox:
 
 Reports are written to `output_dir` (default `./reports/`) with timestamped filenames:
 - `aegis_report_YYYYMMDD_HHMMSS.html`
+- `aegis_report_YYYYMMDD_HHMMSS.json` (when `--json` or `generate_json: true` is set)
 - `aegis_report_YYYYMMDD_HHMMSS.pdf` (when `--pdf` or `generate_pdf: true` is set)
 
 ---

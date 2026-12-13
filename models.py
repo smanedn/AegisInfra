@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 __version__ = "1.0.0"
 
@@ -40,6 +41,19 @@ class Finding:
     fix_id: str | None = None
     fix_description: str | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize finding into a JSON-friendly dictionary."""
+        return {
+            "category": self.category,
+            "target": self.target,
+            "title": self.title,
+            "description": self.description,
+            "severity": self.severity.value,
+            "remediation": self.remediation,
+            "fix_id": self.fix_id,
+            "fix_description": self.fix_description,
+        }
+
 
 @dataclass(slots=True)
 class RemediationLog:
@@ -49,6 +63,15 @@ class RemediationLog:
     target: str
     action: str
     status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize remediation log entry into a JSON-friendly dictionary."""
+        return {
+            "timestamp": self.timestamp,
+            "target": self.target,
+            "action": self.action,
+            "status": self.status,
+        }
 
 
 @dataclass(slots=True)
@@ -77,3 +100,14 @@ class AuditReport:
             self.findings,
             key=lambda f: (SEVERITY_ORDER.get(f.severity, 99), f.category, f.target),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the audit report into a JSON-friendly dictionary."""
+        return {
+            "timestamp": self.timestamp,
+            "hostname": self.hostname,
+            "version": __version__,
+            "summary": self.summary(),
+            "findings": [f.to_dict() for f in self.sorted_findings()],
+            "remediations": [r.to_dict() for r in self.remediations],
+        }

@@ -1,6 +1,6 @@
 """Unit tests for models.py."""
 
-from models import AuditReport, Finding, Severity
+from models import AuditReport, Finding, RemediationLog, Severity
 
 
 def test_audit_report_summary_and_sorting() -> None:
@@ -81,3 +81,41 @@ def test_audit_report_summary_and_sorting() -> None:
         Severity.LOW,
         Severity.INFO,
     ]
+
+
+def test_model_to_dict_serialization() -> None:
+    finding = Finding(
+        category="Docker",
+        target="web",
+        title="Privileged",
+        description="Running privileged",
+        severity=Severity.CRITICAL,
+        remediation="Disable privileged",
+        fix_id="docker.privileged",
+        fix_description="Generate override",
+    )
+    rem = RemediationLog(
+        timestamp="2026-01-01 00:00:00 UTC",
+        target="Docker Compose",
+        action="Generated override",
+        status="APPLIED",
+    )
+    report = AuditReport(
+        timestamp="2026-01-01 00:00:00 UTC",
+        hostname="node-01",
+        findings=[finding],
+        remediations=[rem],
+    )
+
+    f_dict = finding.to_dict()
+    assert f_dict["severity"] == "CRITICAL"
+    assert f_dict["fix_id"] == "docker.privileged"
+
+    r_dict = rem.to_dict()
+    assert r_dict["status"] == "APPLIED"
+
+    rep_dict = report.to_dict()
+    assert rep_dict["hostname"] == "node-01"
+    assert rep_dict["summary"]["CRITICAL"] == 1
+    assert len(rep_dict["findings"]) == 1
+    assert len(rep_dict["remediations"]) == 1

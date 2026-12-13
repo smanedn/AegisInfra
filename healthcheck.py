@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -77,7 +78,7 @@ def _check_config_template() -> CheckResult:
         return CheckResult("Config: config.example.yaml", "FAIL", "Top-level YAML is not a mapping")
 
     expected_sections = {
-        "general": ("output_dir", "generate_pdf"),
+        "general": ("output_dir", "generate_pdf", "generate_json"),
         "network": ("enabled", "targets", "ports", "timeout", "max_workers"),
         "docker": ("enabled", "socket_url", "include_stopped", "max_image_age_days"),
         "proxmox": ("enabled", "host", "port", "user", "token_name", "token_value", "verify_ssl"),
@@ -108,9 +109,12 @@ def _check_module_imports() -> list[CheckResult]:
         "scanner.network",
         "scanner.docker_audit",
         "scanner.proxmox_audit",
+        "remediator",
+        "remediator.fixer",
         "reporter",
         "reporter.generator",
         "main",
+        "start",
     )
     results: list[CheckResult] = []
     for mod in modules:
@@ -183,7 +187,8 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
         from rich.console import Console
 
         from models import AuditReport
-        from reporter.generator import generate_report
+        from remediator.fixer import run_remediation
+        from reporter.generator import generate_json_report, generate_report
         from scanner.docker_audit import run_docker_audit
         from scanner.network import run_network_scan
         from scanner.proxmox_audit import run_proxmox_audit
@@ -268,11 +273,34 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
                 if pdf_path is None or not pdf_path.exists() or pdf_path.stat().st_size == 0:
                     return CheckResult("E2E Mocked Dry Run", "FAIL", "PDF report was not generated or is empty")
 
+            json_path = generate_json_report(
+                report=report,
+                output_dir=tmp_dir,
+                stamp=html_path.stem.removeprefix("aegis_report_"),
+            )
+            if not json_path.exists() or json_path.stat().st_size == 0:
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report was not generated or is empty")
+            json_data = json.loads(json_path.read_text(encoding="utf-8"))
+            if json_data.get("metadata", {}).get("total_findings") != len(report.findings):
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report finding count mismatch")
+
+            dry_logs = run_remediation(
+                report=report,
+                config={"general": {"output_dir": tmp_dir}, "docker": {}, "proxmox": {}},
+                output_dir=Path(tmp_dir),
+                dry_run=True,
+                console=silent_console,
+            )
+            if not dry_logs or any(log.status != "DRY_RUN" for log in dry_logs):
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "Dry-run remediation verification failed")
+            if (Path(tmp_dir) / "docker-compose.override.yml").exists():
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "Dry-run unexpectedly wrote docker-compose.override.yml")
+
         pdf_note = " + PDF verified" if weasyprint_ok else " (PDF skipped)"
         return CheckResult(
             "E2E Mocked Dry Run",
             "PASS",
-            f"{len(report.findings)} findings rendered; HTML{pdf_note}; XSS escaping verified",
+            f"{len(report.findings)} findings rendered; HTML + JSON{pdf_note}; dry-run & XSS escaping verified",
         )
     except Exception as exc:
         return CheckResult("E2E Mocked Dry Run", "FAIL", f"Unexpected error: {exc}")

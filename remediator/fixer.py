@@ -16,8 +16,10 @@ from rich.console import Console
 from rich.table import Table
 
 from models import AuditReport, Finding, RemediationLog
+from scanner.proxmox_audit import _redact_secret
 
 _GUEST_TARGET_RE = re.compile(r"^(lxc|qemu)/(\d+)\s+.*\[([^\]]+)\]$")
+_WILDCARD_PORT_RE = re.compile(r"(?:0\.0\.0\.0|::):(\d+)->(\d+)(?:/(tcp|udp))?", re.IGNORECASE)
 
 
 def _now_utc() -> str:
@@ -124,6 +126,38 @@ def _fix_config_permissions(
         _record(report, str(config_path), f"{action_desc} ({exc})", "FAILED", console)
 
 
+def _extract_localhost_ports(description: str) -> list[str]:
+    """Parse wildcard port bindings from a finding description into 127.0.0.1 mappings."""
+    mappings: list[str] = []
+    seen: set[str] = set()
+    for host_port, container_port, proto in _WILDCARD_PORT_RE.findall(description):
+        suffix = f"/{proto.lower()}" if proto and proto.lower() == "udp" else ""
+        entry = f"127.0.0.1:{host_port}:{container_port}{suffix}"
+        if entry not in seen:
+            seen.add(entry)
+            mappings.append(entry)
+    return mappings
+
+
+def _enable_firewall_in_net_config(current_val: str) -> str:
+    """Return a Proxmox netN string with firewall=1 set cleanly without duplicate keys."""
+    if not current_val.strip():
+        return "firewall=1"
+    parts = [part.strip() for part in current_val.split(",") if part.strip()]
+    updated: list[str] = []
+    seen_firewall = False
+    for part in parts:
+        if part.lower().startswith("firewall="):
+            if not seen_firewall:
+                updated.append("firewall=1")
+                seen_firewall = True
+        else:
+            updated.append(part)
+    if not seen_firewall:
+        updated.append("firewall=1")
+    return ",".join(updated)
+
+
 def _apply_docker_compose_overrides(
     report: AuditReport,
     docker_findings: list[Finding],
@@ -146,18 +180,23 @@ def _apply_docker_compose_overrides(
             svc["privileged"] = False
             svc.setdefault("cap_drop", ["ALL"])
         elif finding.fix_id == "docker.wildcard_port":
-            svc.setdefault("ports", ["127.0.0.1:8080:8080  # Replace with exact container port mapping"])
+            extracted = _extract_localhost_ports(finding.description)
+            existing_ports: list[str] = svc.setdefault("ports", [])
+            for mapping in extracted or ["127.0.0.1:8080:8080"]:
+                if mapping not in existing_ports:
+                    existing_ports.append(mapping)
         elif finding.fix_id == "docker.sensitive_mount":
             svc.setdefault("security_opt", ["no-new-privileges:true"])
 
     payload = {"services": services}
-    action_desc = f"Generate hardened Compose override at '{override_path}'"
+    services_list = ", ".join(services)
+    action_desc = f"Generate hardened Compose override at '{override_path}' for services: {services_list}"
 
     if dry_run:
         _record(
             report,
             "Docker Compose",
-            f"[DRY-RUN] Write {override_path} for services: {', '.join(services)}",
+            f"[DRY-RUN] Write {override_path} for services: {services_list}",
             "DRY_RUN",
             console,
         )
@@ -231,6 +270,14 @@ def _connect_proxmox(proxmox_cfg: dict[str, Any]) -> Any:
     port = int(proxmox_cfg.get("port", 8006))
     verify_ssl = bool(proxmox_cfg.get("verify_ssl", False))
 
+    if not verify_ssl:
+        try:
+            import urllib3
+
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        except Exception:
+            pass
+
     return ProxmoxAPI(
         host,
         port=port,
@@ -267,6 +314,7 @@ def _apply_proxmox_remediations(
     if not fixable:
         return
 
+    token_value = str(proxmox_cfg.get("token_value") or "").strip()
     proxmox = None
 
     def _get_proxmox() -> Any:
@@ -288,7 +336,8 @@ def _apply_proxmox_remediations(
                 _get_proxmox().cluster.firewall.options.put(enable=1)
                 _record(report, finding.target, action_desc, "APPLIED", console)
             except Exception as exc:
-                _record(report, finding.target, f"{action_desc} ({exc})", "FAILED", console)
+                safe_err = _redact_secret(str(exc), token_value)
+                _record(report, finding.target, f"{action_desc} ({safe_err})", "FAILED", console)
 
         elif finding.fix_id == "proxmox.node_firewall":
             node_name = finding.target.removeprefix("node/")
@@ -309,7 +358,8 @@ def _apply_proxmox_remediations(
                 _get_proxmox().nodes(node_name).firewall.options.put(enable=1)
                 _record(report, finding.target, action_desc, "APPLIED", console)
             except Exception as exc:
-                _record(report, finding.target, f"{action_desc} ({exc})", "FAILED", console)
+                safe_err = _redact_secret(str(exc), token_value)
+                _record(report, finding.target, f"{action_desc} ({safe_err})", "FAILED", console)
 
         elif finding.fix_id == "proxmox.guest_firewall":
             match = _GUEST_TARGET_RE.match(finding.target)
@@ -339,11 +389,12 @@ def _apply_proxmox_remediations(
                 guest_api = getattr(px.nodes(node_name), guest_type)(vmid)
                 cfg = guest_api.config.get()
                 current_val = str(cfg.get(iface) or "")
-                updated_val = f"{current_val},firewall=1" if current_val else "firewall=1"
+                updated_val = _enable_firewall_in_net_config(current_val)
                 guest_api.config.put(**{iface: updated_val})
                 _record(report, finding.target, action_desc, "APPLIED", console)
             except Exception as exc:
-                _record(report, finding.target, f"{action_desc} ({exc})", "FAILED", console)
+                safe_err = _redact_secret(str(exc), token_value)
+                _record(report, finding.target, f"{action_desc} ({safe_err})", "FAILED", console)
 
 
 def _render_remediation_table(remediations: list[RemediationLog], console: Console) -> None:

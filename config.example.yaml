@@ -2,10 +2,12 @@
 # Copy this file to config.yaml (or run: python main.py init-config) and adjust for your environment.
 
 general:
-  # Directory where HTML and PDF audit reports will be saved
+  # Directory where HTML, JSON, and PDF audit reports will be saved
   output_dir: "./reports"
   # Set to true to automatically export a PDF alongside the HTML report (requires WeasyPrint system libs)
   generate_pdf: false
+  # Set to true to also export a machine-readable JSON report
+  generate_json: false
 
 network:
   enabled: true

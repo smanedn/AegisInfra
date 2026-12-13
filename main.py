@@ -20,7 +20,7 @@ from rich.table import Table
 
 from models import AuditReport, Finding, Severity, __version__
 from remediator import get_fixable_findings, run_remediation
-from reporter import generate_report
+from reporter import count_unfixed_at_or_above, generate_json_report, generate_report
 from scanner import run_docker_audit, run_network_scan, run_proxmox_audit
 
 app = typer.Typer(
@@ -172,12 +172,52 @@ def init_config() -> None:
     )
 
 
+def _parse_severity_threshold(value: str | None) -> Severity | None:
+    """Validate and parse a --fail-on severity threshold string."""
+    if value is None or not value.strip():
+        return None
+    normalized = value.strip().upper()
+    try:
+        return Severity(normalized)
+    except ValueError:
+        valid = ", ".join(sev.value for sev in Severity)
+        console.print(f"[red]Error: Invalid --fail-on severity '{value}'. Valid options: {valid}.[/red]")
+        raise typer.Exit(code=1) from None
+
+
+def _write_reports(
+    report: AuditReport,
+    output_dir: Path,
+    export_pdf: bool,
+    export_json: bool,
+    updated: bool = False,
+) -> Path:
+    """Write HTML and optional PDF/JSON reports and log their paths."""
+    html_path, pdf_path = generate_report(
+        report=report,
+        output_dir=output_dir,
+        generate_pdf=export_pdf,
+        console=console,
+    )
+    prefix = "Updated " if updated else ""
+    console.print()
+    console.print(f"[bold green]{prefix}HTML report saved:[/bold green] {html_path.resolve()}")
+    if pdf_path is not None:
+        console.print(f"[bold green]{prefix}PDF report saved:[/bold green]  {pdf_path.resolve()}")
+    if export_json:
+        stamp = html_path.stem.removeprefix("aegis_report_")
+        json_path = generate_json_report(report=report, output_dir=output_dir, stamp=stamp)
+        console.print(f"[bold green]{prefix}JSON report saved:[/bold green] {json_path.resolve()}")
+    return html_path
+
+
 def _prompt_interactive_remediation(
     report: AuditReport,
     cfg: dict[str, Any],
     config_path: Path,
     output_dir: Path,
     export_pdf: bool,
+    export_json: bool,
     html_path: Path,
 ) -> Path:
     """Display an interactive fix menu after report generation and regenerate report if fixes run."""
@@ -252,17 +292,13 @@ def _prompt_interactive_remediation(
         finally:
             progress.remove_task(task_id)
 
-    updated_html, updated_pdf = generate_report(
+    return _write_reports(
         report=report,
         output_dir=output_dir,
-        generate_pdf=export_pdf,
-        console=console,
+        export_pdf=export_pdf,
+        export_json=export_json,
+        updated=True,
     )
-    console.print()
-    console.print(f"[bold green]Updated HTML report saved:[/bold green] {updated_html.resolve()}")
-    if updated_pdf is not None:
-        console.print(f"[bold green]Updated PDF report saved:[/bold green]  {updated_pdf.resolve()}")
-    return updated_html
 
 
 @app.command("scan")
@@ -277,6 +313,11 @@ def scan(
         False,
         "--pdf",
         help="Export a PDF report alongside the standalone HTML report.",
+    ),
+    json_report: bool = typer.Option(
+        False,
+        "--json",
+        help="Export a machine-readable JSON report alongside the HTML report.",
     ),
     output: Path | None = typer.Option(
         None,
@@ -299,12 +340,19 @@ def scan(
         "--non-interactive",
         help="Skip the interactive remediation menu after report generation.",
     ),
+    fail_on: str | None = typer.Option(
+        None,
+        "--fail-on",
+        help="Exit with code 2 if any unfixed finding meets or exceeds this severity (CRITICAL, HIGH, MEDIUM, LOW, INFO).",
+    ),
 ) -> Path:
-    """Run enabled security audit modules and generate HTML/PDF reports."""
+    """Run enabled security audit modules and generate HTML/PDF/JSON reports."""
+    threshold = _parse_severity_threshold(fail_on)
     cfg = _load_config(config)
     general_cfg = cfg.get("general") or {}
     output_dir = output or Path(str(general_cfg.get("output_dir") or "./reports"))
     export_pdf = pdf or bool(general_cfg.get("generate_pdf", False))
+    export_json = json_report or bool(general_cfg.get("generate_json", False))
 
     hostname = socket.gethostname()
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -343,17 +391,13 @@ def scan(
 
     _render_terminal_summary(report)
 
-    html_path, pdf_path = generate_report(
+    html_path = _write_reports(
         report=report,
         output_dir=output_dir,
-        generate_pdf=export_pdf,
-        console=console,
+        export_pdf=export_pdf,
+        export_json=export_json,
+        updated=False,
     )
-
-    console.print()
-    console.print(f"[bold green]HTML report saved:[/bold green] {html_path.resolve()}")
-    if pdf_path is not None:
-        console.print(f"[bold green]PDF report saved:[/bold green]  {pdf_path.resolve()}")
 
     is_interactive = (
         sys.stdin is not None
@@ -371,16 +415,13 @@ def scan(
             dry_run=dry_run,
             console=console,
         )
-        html_path, pdf_path = generate_report(
+        html_path = _write_reports(
             report=report,
             output_dir=output_dir,
-            generate_pdf=export_pdf,
-            console=console,
+            export_pdf=export_pdf,
+            export_json=export_json,
+            updated=True,
         )
-        console.print()
-        console.print(f"[bold green]Updated HTML report saved:[/bold green] {html_path.resolve()}")
-        if pdf_path is not None:
-            console.print(f"[bold green]Updated PDF report saved:[/bold green]  {pdf_path.resolve()}")
     elif is_interactive:
         html_path = _prompt_interactive_remediation(
             report=report,
@@ -388,8 +429,18 @@ def scan(
             config_path=config,
             output_dir=output_dir,
             export_pdf=export_pdf,
+            export_json=export_json,
             html_path=html_path,
         )
+
+    if threshold is not None:
+        breaching = count_unfixed_at_or_above(report, threshold)
+        if breaching > 0:
+            console.print(
+                f"\n[bold red]Policy gate failed:[/bold red] {breaching} unfixed finding(s) "
+                f"at or above {threshold.value} severity."
+            )
+            raise typer.Exit(code=2)
 
     return html_path
 

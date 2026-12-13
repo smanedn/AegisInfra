@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader
 from rich.console import Console
 
-from models import AuditReport, Finding, RemediationLog
+from models import SEVERITY_ORDER, AuditReport, Finding, RemediationLog, Severity, __version__
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent
 _TEMPLATE_NAME = "template.html"
@@ -58,6 +59,13 @@ def _match_applied_remediation(
         if log.target == finding.target:
             return log
         if finding.fix_id in {"docker.privileged", "docker.sensitive_mount", "docker.wildcard_port"} and log.target == "Docker Compose":
+            marker = "for services: "
+            if marker in log.action:
+                services_part = log.action.split(marker, 1)[1]
+                services = {s.strip() for s in services_part.split(",") if s.strip()}
+                if finding.target in services:
+                    return log
+                continue
             return log
         if finding.fix_id == "docker.prune_images" and log.target == "Docker Images":
             return log
@@ -101,6 +109,92 @@ def _build_finding_views(
     return views, counts
 
 
+def _compute_report_metrics(report: AuditReport) -> dict[str, Any]:
+    """Compute sorted findings, fix views, and before/after security scores."""
+    summary = report.summary()
+    sorted_findings = report.sorted_findings()
+    finding_views, fix_counts = _build_finding_views(sorted_findings, report.remediations)
+
+    before_score, _, _ = _calculate_security_score(summary)
+    remaining_summary = {sev: 0 for sev in summary}
+    for view in finding_views:
+        if view["fix_status"] != "FIXED":
+            remaining_summary[view["finding"].severity.value] += 1
+
+    has_applied_fixes = any(r.status == "APPLIED" for r in report.remediations)
+    security_score, score_label, score_color = _calculate_security_score(
+        remaining_summary if has_applied_fixes else summary
+    )
+
+    return {
+        "summary": summary,
+        "sorted_findings": sorted_findings,
+        "finding_views": finding_views,
+        "fix_counts": fix_counts,
+        "has_applied_fixes": has_applied_fixes,
+        "before_score": before_score,
+        "security_score": security_score,
+        "score_label": score_label,
+        "score_color": score_color,
+    }
+
+
+def count_unfixed_at_or_above(report: AuditReport, threshold: Severity) -> int:
+    """Count findings not marked FIXED whose severity meets or exceeds threshold."""
+    threshold_rank = SEVERITY_ORDER[threshold]
+    finding_views, _ = _build_finding_views(report.sorted_findings(), report.remediations)
+    return sum(
+        1
+        for view in finding_views
+        if view["fix_status"] != "FIXED"
+        and SEVERITY_ORDER.get(view["finding"].severity, 99) <= threshold_rank
+    )
+
+
+def generate_json_report(
+    report: AuditReport,
+    output_dir: str | Path,
+    stamp: str | None = None,
+) -> Path:
+    """Write a machine-readable JSON audit report to disk."""
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    metrics = _compute_report_metrics(report)
+    resolved_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_path = target_dir / f"aegis_report_{resolved_stamp}.json"
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "tool": {"name": "AegisInfra", "version": __version__},
+        "metadata": {
+            "hostname": report.hostname,
+            "timestamp": report.timestamp,
+            "total_findings": len(metrics["sorted_findings"]),
+        },
+        "score": {
+            "current": metrics["security_score"],
+            "before_remediation": metrics["before_score"],
+            "label": metrics["score_label"],
+            "has_applied_fixes": metrics["has_applied_fixes"],
+        },
+        "summary": metrics["summary"],
+        "fix_summary": metrics["fix_counts"],
+        "findings": [
+            {
+                **view["finding"].to_dict(),
+                "fix_status": view["fix_status"],
+                "applied_action": view["applied_action"] or None,
+            }
+            for view in metrics["finding_views"]
+        ],
+        "remediations": [r.to_dict() for r in report.remediations],
+    }
+
+    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return json_path
+
+
 def generate_report(
     report: AuditReport,
     output_dir: str | Path,
@@ -129,32 +223,18 @@ def generate_report(
     )
     template = env.get_template(_TEMPLATE_NAME)
 
-    summary = report.summary()
-    sorted_findings = report.sorted_findings()
-    finding_views, fix_counts = _build_finding_views(sorted_findings, report.remediations)
-
-    before_score, _, _ = _calculate_security_score(summary)
-    remaining_summary = {sev: 0 for sev in summary}
-    for view in finding_views:
-        if view["fix_status"] != "FIXED":
-            remaining_summary[view["finding"].severity.value] += 1
-
-    has_applied_fixes = any(r.status == "APPLIED" for r in report.remediations)
-    security_score, score_label, score_color = _calculate_security_score(
-        remaining_summary if has_applied_fixes else summary
-    )
-
+    metrics = _compute_report_metrics(report)
     rendered_html = template.render(
         report=report,
-        summary=summary,
-        findings=sorted_findings,
-        finding_views=finding_views,
-        fix_counts=fix_counts,
-        has_applied_fixes=has_applied_fixes,
-        before_score=before_score,
-        security_score=security_score,
-        score_label=score_label,
-        score_color=score_color,
+        summary=metrics["summary"],
+        findings=metrics["sorted_findings"],
+        finding_views=metrics["finding_views"],
+        fix_counts=metrics["fix_counts"],
+        has_applied_fixes=metrics["has_applied_fixes"],
+        before_score=metrics["before_score"],
+        security_score=metrics["security_score"],
+        score_label=metrics["score_label"],
+        score_color=metrics["score_color"],
     )
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -52,3 +52,30 @@ def test_network_scan_classifies_ports_and_handles_timeouts() -> None:
 
     assert by_target["127.0.0.1:22"].severity == Severity.INFO
     assert "OpenSSH_9.6" in by_target["127.0.0.1:22"].description
+
+
+def test_network_scan_classifies_port_9090_and_skips_invalid_ports() -> None:
+    def fake_create_connection(address: tuple[str, int], timeout: float = 1.5) -> MagicMock:
+        _host, port = address
+        if port == 9090:
+            sock = MagicMock()
+            sock.__enter__.return_value = sock
+            sock.__exit__.return_value = False
+            sock.recv.return_value = b"HTTP/1.1 200 OK"
+            return sock
+        raise OSError("Connection refused")
+
+    cfg = {
+        "enabled": True,
+        "targets": ["127.0.0.1"],
+        "ports": [9090, "not-a-port", 0, 70000],
+        "timeout": 0.5,
+        "max_workers": 2,
+    }
+
+    with patch("scanner.network.socket.create_connection", side_effect=fake_create_connection):
+        findings = run_network_scan(cfg, console=Console(quiet=True))
+
+    assert len(findings) == 1
+    assert findings[0].target == "127.0.0.1:9090"
+    assert findings[0].severity == Severity.MEDIUM

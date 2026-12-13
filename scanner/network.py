@@ -165,6 +165,13 @@ _PORT_RULES: dict[int, _PortRule] = {
         description="Port 9000 is open (commonly Portainer or admin interfaces) without transport encryption.",
         remediation="Restrict access to localhost/VPN and terminate TLS in front of the service.",
     ),
+    9090: _PortRule(
+        service="Prometheus/Cockpit",
+        severity=Severity.MEDIUM,
+        title="Unencrypted Metrics or Management Port Exposed",
+        description="Port 9090 is open (commonly Prometheus or Cockpit) without transport encryption.",
+        remediation="Bind the service to 127.0.0.1 or a management VLAN and terminate TLS via a reverse proxy.",
+    ),
     3306: _PortRule(
         service="MySQL/MariaDB",
         severity=Severity.MEDIUM,
@@ -370,7 +377,16 @@ def run_network_scan(
     max_workers = max(1, int(config.get("max_workers", 50)))
 
     hosts = _expand_targets(raw_targets, out)
-    ports = sorted({int(p) for p in raw_ports if 1 <= int(p) <= 65535})
+    parsed_ports: set[int] = set()
+    for p in raw_ports:
+        try:
+            port_num = int(p)
+        except (TypeError, ValueError):
+            out.print(f"[yellow]Warning: Ignoring invalid port entry '{p}'.[/yellow]")
+            continue
+        if 1 <= port_num <= 65535:
+            parsed_ports.add(port_num)
+    ports = sorted(parsed_ports)
 
     if not hosts or not ports:
         out.print("[yellow]Warning: Network scan skipped (no valid targets or ports configured).[/yellow]")

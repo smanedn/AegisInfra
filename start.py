@@ -155,6 +155,11 @@ def start(
         "--pdf",
         help="Export a PDF report alongside the standalone HTML report.",
     ),
+    json_report: bool = typer.Option(
+        False,
+        "--json",
+        help="Export a machine-readable JSON report alongside the HTML report.",
+    ),
     no_browser: bool = typer.Option(
         False,
         "--no-browser",
@@ -174,6 +179,11 @@ def start(
         False,
         "--non-interactive",
         help="Skip the interactive remediation menu after report generation.",
+    ),
+    fail_on: str | None = typer.Option(
+        None,
+        "--fail-on",
+        help="Exit with code 2 if any unfixed finding meets or exceeds this severity (CRITICAL, HIGH, MEDIUM, LOW, INFO).",
     ),
 ) -> None:
     """Auto-setup config, verify environment & tests, and run the AegisInfra audit."""
@@ -199,10 +209,12 @@ def start(
     html_path = run_real_scan(
         config=config,
         pdf=pdf,
+        json_report=json_report,
         output=None,
         fix=fix,
         dry_run=dry_run,
         non_interactive=non_interactive,
+        fail_on=fail_on,
     )
 
     if not no_browser and html_path is not None and html_path.exists():
