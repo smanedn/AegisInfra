@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ _WILDCARD_PORT_RE = re.compile(r"(?:0\.0\.0\.0|::):(\d+)->(\d+)(?:/(tcp|udp))?",
 
 
 def _now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def get_fixable_findings(report: AuditReport) -> list[Finding]:
@@ -167,7 +167,13 @@ def _apply_docker_compose_overrides(
     console: Console,
 ) -> None:
     """Generate a non-destructive docker-compose.override.yml for container hardening."""
-    compose_fix_ids = {"docker.privileged", "docker.sensitive_mount", "docker.wildcard_port"}
+    compose_fix_ids = {
+        "docker.privileged",
+        "docker.sensitive_mount",
+        "docker.wildcard_port",
+        "docker.dangerous_caps",
+        "docker.no_new_privileges",
+    }
     relevant = [f for f in docker_findings if f.fix_id in compose_fix_ids]
     if not relevant:
         return
@@ -176,8 +182,9 @@ def _apply_docker_compose_overrides(
     services: dict[str, dict[str, Any]] = {}
     for finding in relevant:
         svc = services.setdefault(finding.target, {})
-        if finding.fix_id == "docker.privileged":
-            svc["privileged"] = False
+        if finding.fix_id in {"docker.privileged", "docker.dangerous_caps"}:
+            if finding.fix_id == "docker.privileged":
+                svc["privileged"] = False
             svc.setdefault("cap_drop", ["ALL"])
         elif finding.fix_id == "docker.wildcard_port":
             extracted = _extract_localhost_ports(finding.description)
@@ -185,8 +192,10 @@ def _apply_docker_compose_overrides(
             for mapping in extracted or ["127.0.0.1:8080:8080"]:
                 if mapping not in existing_ports:
                     existing_ports.append(mapping)
-        elif finding.fix_id == "docker.sensitive_mount":
-            svc.setdefault("security_opt", ["no-new-privileges:true"])
+        elif finding.fix_id in {"docker.sensitive_mount", "docker.no_new_privileges"}:
+            sec_opts: list[str] = svc.setdefault("security_opt", [])
+            if "no-new-privileges:true" not in sec_opts:
+                sec_opts.append("no-new-privileges:true")
 
     payload = {"services": services}
     services_list = ", ".join(services)
@@ -382,11 +391,11 @@ def _apply_proxmox_remediations(
                 continue
             try:
                 px = _get_proxmox()
-                node_name = _find_guest_node(px, guest_type, vmid)
-                if not node_name:
+                guest_node = _find_guest_node(px, guest_type, vmid)
+                if not guest_node:
                     _record(report, finding.target, "Guest node not found", "FAILED", console)
                     continue
-                guest_api = getattr(px.nodes(node_name), guest_type)(vmid)
+                guest_api = getattr(px.nodes(guest_node), guest_type)(vmid)
                 cfg = guest_api.config.get()
                 current_val = str(cfg.get(iface) or "")
                 updated_val = _enable_firewall_in_net_config(current_val)

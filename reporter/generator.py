@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -42,12 +43,25 @@ def _cli_snippet_for_finding(finding: Finding) -> str:
         "docker.privileged": "python main.py scan --fix  # generates hardened docker-compose.override.yml",
         "docker.sensitive_mount": "python main.py scan --fix  # adds no-new-privileges override",
         "docker.wildcard_port": "python main.py scan --fix  # rebinds 0.0.0.0 ports to 127.0.0.1",
+        "docker.dangerous_caps": "python main.py scan --fix  # drops all Linux capabilities in override",
+        "docker.no_new_privileges": "python main.py scan --fix  # sets security_opt: no-new-privileges:true",
         "docker.prune_images": "docker image prune -f",
         "proxmox.cluster_firewall": "pvesh set /cluster/firewall/options -enable 1",
         "proxmox.node_firewall": f"pvesh set /nodes/{finding.target.removeprefix('node/')}/firewall/options -enable 1",
         "proxmox.guest_firewall": "python main.py scan --fix  # enables firewall=1 via Proxmox API",
     }
     return mapping.get(finding.fix_id or "", "python main.py scan --fix")
+
+
+_COMPOSE_FIX_IDS = frozenset(
+    {
+        "docker.privileged",
+        "docker.sensitive_mount",
+        "docker.wildcard_port",
+        "docker.dangerous_caps",
+        "docker.no_new_privileges",
+    }
+)
 
 
 def _match_applied_remediation(
@@ -58,7 +72,7 @@ def _match_applied_remediation(
     for log in applied_logs:
         if log.target == finding.target:
             return log
-        if finding.fix_id in {"docker.privileged", "docker.sensitive_mount", "docker.wildcard_port"} and log.target == "Docker Compose":
+        if finding.fix_id in _COMPOSE_FIX_IDS and log.target == "Docker Compose":
             marker = "for services: "
             if marker in log.action:
                 services_part = log.action.split(marker, 1)[1]
@@ -79,22 +93,27 @@ def _build_finding_views(
     """Attach fix status metadata to each finding and return status counts."""
     applied_logs = [r for r in remediations if r.status == "APPLIED"]
     views: list[dict[str, Any]] = []
-    counts = {"FIXED": 0, "FIX AVAILABLE": 0, "MANUAL REVIEW": 0}
+    counts = {"FIXED": 0, "FIX AVAILABLE": 0, "MANUAL REVIEW": 0, "SUPPRESSED": 0}
 
     for finding in findings:
-        matched = _match_applied_remediation(finding, applied_logs)
-        if matched is not None:
-            fix_status = "FIXED"
-            applied_action = matched.action
+        if finding.suppressed:
+            fix_status = "SUPPRESSED"
+            applied_action = finding.suppression_reason or "Suppressed by policy"
             fix_command = ""
-        elif finding.fix_id is not None:
-            fix_status = "FIX AVAILABLE"
-            applied_action = ""
-            fix_command = _cli_snippet_for_finding(finding)
         else:
-            fix_status = "MANUAL REVIEW"
-            applied_action = ""
-            fix_command = ""
+            matched = _match_applied_remediation(finding, applied_logs)
+            if matched is not None:
+                fix_status = "FIXED"
+                applied_action = matched.action
+                fix_command = ""
+            elif finding.fix_id is not None:
+                fix_status = "FIX AVAILABLE"
+                applied_action = ""
+                fix_command = _cli_snippet_for_finding(finding)
+            else:
+                fix_status = "MANUAL REVIEW"
+                applied_action = ""
+                fix_command = ""
 
         counts[fix_status] += 1
         views.append(
@@ -115,15 +134,19 @@ def _compute_report_metrics(report: AuditReport) -> dict[str, Any]:
     sorted_findings = report.sorted_findings()
     finding_views, fix_counts = _build_finding_views(sorted_findings, report.remediations)
 
-    before_score, _, _ = _calculate_security_score(summary)
+    active_summary = {sev: 0 for sev in summary}
     remaining_summary = {sev: 0 for sev in summary}
     for view in finding_views:
-        if view["fix_status"] != "FIXED":
-            remaining_summary[view["finding"].severity.value] += 1
+        sev_key = view["finding"].severity.value
+        if view["fix_status"] != "SUPPRESSED":
+            active_summary[sev_key] += 1
+        if view["fix_status"] not in {"FIXED", "SUPPRESSED"}:
+            remaining_summary[sev_key] += 1
 
+    before_score, _, _ = _calculate_security_score(active_summary)
     has_applied_fixes = any(r.status == "APPLIED" for r in report.remediations)
     security_score, score_label, score_color = _calculate_security_score(
-        remaining_summary if has_applied_fixes else summary
+        remaining_summary if has_applied_fixes else active_summary
     )
 
     return {
@@ -140,31 +163,21 @@ def _compute_report_metrics(report: AuditReport) -> dict[str, Any]:
 
 
 def count_unfixed_at_or_above(report: AuditReport, threshold: Severity) -> int:
-    """Count findings not marked FIXED whose severity meets or exceeds threshold."""
+    """Count active findings not marked FIXED or SUPPRESSED at or above threshold."""
     threshold_rank = SEVERITY_ORDER[threshold]
     finding_views, _ = _build_finding_views(report.sorted_findings(), report.remediations)
     return sum(
         1
         for view in finding_views
-        if view["fix_status"] != "FIXED"
+        if view["fix_status"] not in {"FIXED", "SUPPRESSED"}
         and SEVERITY_ORDER.get(view["finding"].severity, 99) <= threshold_rank
     )
 
 
-def generate_json_report(
-    report: AuditReport,
-    output_dir: str | Path,
-    stamp: str | None = None,
-) -> Path:
-    """Write a machine-readable JSON audit report to disk."""
-    target_dir = Path(output_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
+def build_json_payload(report: AuditReport) -> dict[str, Any]:
+    """Build the structured JSON report dictionary for export or baseline diffing."""
     metrics = _compute_report_metrics(report)
-    resolved_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_path = target_dir / f"aegis_report_{resolved_stamp}.json"
-
-    payload: dict[str, Any] = {
+    return {
         "schema_version": "1.0",
         "tool": {"name": "AegisInfra", "version": __version__},
         "metadata": {
@@ -191,8 +204,111 @@ def generate_json_report(
         "remediations": [r.to_dict() for r in report.remediations],
     }
 
+
+def generate_json_report(
+    report: AuditReport,
+    output_dir: str | Path,
+    stamp: str | None = None,
+) -> Path:
+    """Write a machine-readable JSON audit report to disk."""
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_path = target_dir / f"aegis_report_{resolved_stamp}.json"
+    payload = build_json_payload(report)
+
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return json_path
+
+
+def _slugify_rule_id(category: str, title: str) -> str:
+    """Create a stable SARIF ruleId from a finding category and title."""
+    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "finding"
+    return f"{category.lower()}.{slug}"
+
+
+def generate_sarif_report(
+    report: AuditReport,
+    output_dir: str | Path,
+    stamp: str | None = None,
+) -> Path:
+    """Write a SARIF 2.1.0 audit report suitable for GitHub Code Scanning."""
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    sarif_path = target_dir / f"aegis_report_{resolved_stamp}.sarif"
+
+    level_map = {
+        Severity.CRITICAL: "error",
+        Severity.HIGH: "error",
+        Severity.MEDIUM: "warning",
+        Severity.LOW: "note",
+        Severity.INFO: "note",
+    }
+
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    for finding in report.sorted_findings():
+        rule_id = _slugify_rule_id(finding.category, finding.title)
+        if rule_id not in rules_by_id:
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "name": finding.title,
+                "shortDescription": {"text": finding.title},
+                "help": {"text": finding.remediation},
+                "defaultConfiguration": {"level": level_map.get(finding.severity, "note")},
+                "properties": {"category": finding.category, "severity": finding.severity.value},
+            }
+
+        result_entry: dict[str, Any] = {
+            "ruleId": rule_id,
+            "level": level_map.get(finding.severity, "note"),
+            "message": {"text": f"{finding.description} Remediation: {finding.remediation}"},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": finding.target},
+                    }
+                }
+            ],
+            "properties": {
+                "category": finding.category,
+                "severity": finding.severity.value,
+                "fix_id": finding.fix_id,
+            },
+        }
+        if finding.suppressed:
+            result_entry["suppressions"] = [
+                {
+                    "kind": "inSource",
+                    "justification": finding.suppression_reason or "Suppressed by policy",
+                }
+            ]
+        results.append(result_entry)
+
+    sarif_payload: dict[str, Any] = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "AegisInfra",
+                        "version": __version__,
+                        "informationUri": "https://github.com/lorenzotirelli/AegisInfra",
+                        "rules": list(rules_by_id.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+    sarif_path.write_text(json.dumps(sarif_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return sarif_path
 
 
 def generate_report(
@@ -244,7 +360,7 @@ def generate_report(
     pdf_path: Path | None = None
     if generate_pdf:
         try:
-            from weasyprint import HTML  # type: ignore[import-untyped]
+            from weasyprint import HTML
 
             candidate_pdf = target_dir / f"aegis_report_{stamp}.pdf"
             HTML(string=rendered_html, base_url=str(_TEMPLATE_DIR)).write_pdf(str(candidate_pdf))

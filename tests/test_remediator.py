@@ -1,9 +1,9 @@
 """Unit tests for remediator/fixer.py."""
 
-import yaml
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import yaml
 from rich.console import Console
 
 from models import AuditReport, Finding, Severity
@@ -224,7 +224,10 @@ def test_docker_compose_override_uses_extracted_ports_and_scopes_fixed_status(tm
         category="Docker",
         target="web-app",
         title="Wildcard Port",
-        description="Container 'web-app' exposes ports on all network interfaces: 0.0.0.0:8080->80/tcp, :::8443->443/tcp.",
+        description=(
+            "Container 'web-app' exposes ports on all network interfaces: "
+            "0.0.0.0:8080->80/tcp, :::8443->443/tcp."
+        ),
         severity=Severity.MEDIUM,
         remediation="Bind to 127.0.0.1",
         fix_id="docker.wildcard_port",

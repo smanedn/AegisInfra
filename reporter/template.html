@@ -495,6 +495,17 @@
     .fix-FIXED         { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
     .fix-FIX_AVAILABLE { background: #dbeafe; color: #1d4ed8; border: 1px solid #93c5fd; }
     .fix-MANUAL_REVIEW { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+    .fix-SUPPRESSED    { background: #f3e8ff; color: #6b21a8; border: 1px solid #d8b4fe; }
+
+    .fix-suppressed-note {
+      margin-top: 0.65rem;
+      background: #faf5ff;
+      border: 1px solid #e9d5ff;
+      color: #6b21a8;
+      border-radius: 8px;
+      padding: 0.55rem 0.85rem;
+      font-size: 0.84rem;
+    }
 
     .fix-snippet-box {
       display: flex;
@@ -644,6 +655,9 @@
         <span class="fix-badge fix-FIXED">Fixed: {{ fix_counts["FIXED"] }}</span>
         <span class="fix-badge fix-FIX_AVAILABLE">Fix Available: {{ fix_counts["FIX AVAILABLE"] }}</span>
         <span class="fix-badge fix-MANUAL_REVIEW">Manual Review: {{ fix_counts["MANUAL REVIEW"] }}</span>
+        {% if fix_counts["SUPPRESSED"] > 0 %}
+        <span class="fix-badge fix-SUPPRESSED">Suppressed: {{ fix_counts["SUPPRESSED"] }}</span>
+        {% endif %}
       </div>
     </section>
 
@@ -660,6 +674,7 @@
         <select id="category-filter" class="search-input" style="min-width: 150px;" onchange="applyFilters()">
           <option value="ALL">All Categories</option>
           <option value="Network">Network</option>
+          <option value="TLS">TLS</option>
           <option value="Docker">Docker</option>
           <option value="Proxmox">Proxmox</option>
         </select>
@@ -703,6 +718,10 @@
         {% if item.fix_status == "FIXED" and item.applied_action %}
         <div class="fix-applied-note">
           <strong>Applied Action:</strong> {{ item.applied_action }}
+        </div>
+        {% elif item.fix_status == "SUPPRESSED" and item.applied_action %}
+        <div class="fix-suppressed-note">
+          <strong>Suppressed:</strong> {{ item.applied_action }}
         </div>
         {% elif item.fix_status == "FIX AVAILABLE" and item.fix_command %}
         <div class="fix-snippet-box">

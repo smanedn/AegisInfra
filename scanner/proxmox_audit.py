@@ -317,7 +317,10 @@ def run_proxmox_audit(
         nodes = proxmox.nodes.get()
     except Exception as exc:
         safe_err = _redact_secret(str(exc), token_value)
-        out.print(f"[yellow]Warning: Unable to connect to Proxmox VE at {host}:{port} ({safe_err}); skipping Proxmox audit.[/yellow]")
+        out.print(
+            f"[yellow]Warning: Unable to connect to Proxmox VE at {host}:{port} "
+            f"({safe_err}); skipping Proxmox audit.[/yellow]"
+        )
         return []
 
     findings: list[Finding] = []

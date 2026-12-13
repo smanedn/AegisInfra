@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from rich.console import Console
@@ -10,6 +11,13 @@ from rich.console import Console
 from models import Finding, Severity
 
 _SENSITIVE_MOUNT_PREFIXES = ("/var/run/docker.sock", "/etc", "/root")
+_DANGEROUS_CAPABILITIES = frozenset(
+    {"SYS_ADMIN", "SYS_PTRACE", "NET_ADMIN", "SYS_MODULE", "DAC_OVERRIDE", "ALL"}
+)
+_SECRET_ENV_RE = re.compile(
+    r"(?:^|_)(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY)(?:$|_)",
+    re.IGNORECASE,
+)
 
 
 def _is_sensitive_mount(source: str) -> bool:
@@ -170,6 +178,104 @@ def _audit_container(container: Any) -> list[Finding]:
             )
         )
 
+    # 6. Dangerous Linux capabilities -> HIGH
+    raw_caps = host_cfg.get("CapAdd") or []
+    dangerous_caps = sorted(
+        {
+            str(cap).strip().upper().removeprefix("CAP_")
+            for cap in raw_caps
+            if str(cap).strip().upper().removeprefix("CAP_") in _DANGEROUS_CAPABILITIES
+        }
+    )
+    if dangerous_caps:
+        findings.append(
+            Finding(
+                category="Docker",
+                target=name,
+                title="Dangerous Linux Capabilities Added",
+                description=(
+                    f"Container '{name}' grants high-risk Linux capabilities: "
+                    f"{', '.join(dangerous_caps)}."
+                ),
+                severity=Severity.HIGH,
+                remediation=(
+                    "Drop all capabilities with '--cap-drop=ALL' (cap_drop: [ALL]) and "
+                    "add back only strictly necessary minimal capabilities."
+                ),
+                fix_id="docker.dangerous_caps",
+                fix_description="Generate docker-compose.override.yml dropping all capabilities",
+            )
+        )
+
+    # 7. Plaintext secrets in environment variables -> HIGH (names only, never values)
+    secret_env_names: list[str] = []
+    for entry in cfg.get("Env") or []:
+        text = str(entry)
+        if "=" not in text:
+            continue
+        env_key, env_val = text.split("=", 1)
+        env_key = env_key.strip()
+        if env_key and env_val.strip() and _SECRET_ENV_RE.search(env_key):
+            if env_key not in secret_env_names:
+                secret_env_names.append(env_key)
+    if secret_env_names:
+        findings.append(
+            Finding(
+                category="Docker",
+                target=name,
+                title="Potential Secrets Exposed in Container Environment",
+                description=(
+                    f"Container '{name}' defines sensitive-looking environment variable(s) "
+                    f"({', '.join(secret_env_names)}) whose values are readable via 'docker inspect'."
+                ),
+                severity=Severity.HIGH,
+                remediation=(
+                    "Move credentials from environment variables to Docker Secrets, mounted "
+                    "secret files, or a dedicated secrets manager."
+                ),
+            )
+        )
+
+    # 8. Missing no-new-privileges security option -> LOW
+    sec_opts = {str(opt).strip().lower().replace(" ", "") for opt in (host_cfg.get("SecurityOpt") or [])}
+    if "no-new-privileges:true" not in sec_opts and "no-new-privileges" not in sec_opts:
+        findings.append(
+            Finding(
+                category="Docker",
+                target=name,
+                title="Container Missing 'no-new-privileges' Security Option",
+                description=(
+                    f"Container '{name}' does not enforce 'no-new-privileges:true', "
+                    "allowing processes to gain elevated privileges via setuid/setgid binaries."
+                ),
+                severity=Severity.LOW,
+                remediation="Set '--security-opt=no-new-privileges:true' in container or Compose configuration.",
+                fix_id="docker.no_new_privileges",
+                fix_description="Generate docker-compose.override.yml enabling no-new-privileges",
+            )
+        )
+
+    # 9. Unbounded memory limit -> INFO
+    raw_mem = host_cfg.get("Memory")
+    try:
+        mem_limit = int(raw_mem) if raw_mem is not None else 0
+    except (TypeError, ValueError):
+        mem_limit = 0
+    if mem_limit == 0:
+        findings.append(
+            Finding(
+                category="Docker",
+                target=name,
+                title="Container Has No Memory Limit Configured",
+                description=(
+                    f"Container '{name}' has no memory limit configured (Memory=0), "
+                    "allowing a runaway process to exhaust host RAM."
+                ),
+                severity=Severity.INFO,
+                remediation="Configure a memory limit (e.g., '--memory=512m' or deploy.resources.limits.memory).",
+            )
+        )
+
     return findings
 
 
@@ -192,7 +298,7 @@ def _parse_docker_timestamp(ts: str) -> datetime | None:
             cleaned = f"{head}.{tail[:6]}"
     try:
         dt = datetime.fromisoformat(cleaned)
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -200,7 +306,7 @@ def _parse_docker_timestamp(ts: str) -> datetime | None:
 def _audit_images(client: Any, max_image_age_days: int) -> list[Finding]:
     """Audit local Docker images for staleness and mutable :latest tags."""
     findings: list[Finding] = []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     for image in client.images.list():
         tags: list[str] = image.tags or []

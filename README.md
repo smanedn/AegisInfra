@@ -17,21 +17,21 @@
   - Concurrent TCP port scanning across IP addresses and CIDR subnets (`ThreadPoolExecutor`).
   - Non-intrusive socket banner grabbing to fingerprint exposed services.
   - Risk-based severity classification (e.g., unencrypted Telnet/FTP, unauthenticated Docker `2375`, exposed Redis `6379` vs. plain HTTP/databases vs. informational SSH/HTTPS).
+- **TLS/SSL Auditor (`scanner/tls_audit.py`)**
+  - Probes exposed TLS ports (`443`, `8443`, `8006`, `2376`) using Python stdlib `ssl`.
+  - Flags expired certificates (`CRITICAL`), certificates expiring soon (`HIGH`/`MEDIUM`), deprecated protocols (`SSLv3`, `TLSv1`, `TLSv1.1` → `HIGH`), and self-signed/untrusted certificates (`LOW`).
 - **Docker Security Auditor (`scanner/docker_audit.py`)**
   - Detects containers running in `--privileged` mode (`CRITICAL`).
-  - Flags sensitive host bind mounts such as `/var/run/docker.sock`, `/`, `/etc`, and `/root` (`HIGH`).
-  - Identifies ports bound to `0.0.0.0` / `::` instead of `127.0.0.1` (`MEDIUM`).
-  - Flags `network_mode: host` and `pid_mode: host` namespace sharing (`MEDIUM`).
-  - Checks for containers running as `root` (`LOW`), outdated images (`LOW`), and mutable `:latest` tags (`INFO`).
+  - Flags sensitive host bind mounts (`HIGH`), dangerous Linux capabilities like `SYS_ADMIN`/`SYS_PTRACE` (`HIGH`), and plaintext secrets in environment variables (`HIGH`, names only).
+  - Identifies ports bound to `0.0.0.0` / `::` (`MEDIUM`), `network_mode: host` / `pid_mode: host` (`MEDIUM`), missing `no-new-privileges` (`LOW`), `root` user (`LOW`), outdated images (`LOW`), unbounded memory (`INFO`), and mutable `:latest` tags (`INFO`).
 - **Proxmox VE Auditor (`scanner/proxmox_audit.py`)**
   - Authenticates via Proxmox API Tokens (`proxmoxer`).
   - Flags privileged LXC containers (`unprivileged=0` or unset) and risky LXC features (`nesting=1`, `keyctl=1`, etc.) on privileged containers (`HIGH`).
   - Checks if the firewall is disabled at the Datacenter, Node, or individual VM/LXC network interface level (`MEDIUM`).
   - Detects API tokens configured without privilege separation (`privsep=0`) (`MEDIUM`).
-- **Standalone HTML & Optional PDF Reporting (`reporter/`)**
-  - Single-file HTML report with embedded CSS/JS (zero external CDN dependencies).
-  - Executive summary, severity cards, category/severity/keyword filtering, and actionable remediation guidance.
-  - Optional PDF export via WeasyPrint (gracefully degrades to HTML-only if system GTK/Pango libraries are missing).
+- **Standalone HTML, JSON, SARIF 2.1.0 & Optional PDF Reporting (`reporter/`)**
+  - Single-file HTML report with embedded CSS/JS (zero external CDN dependencies), suppression policy support, and drift detection (`diff` / `--baseline`).
+  - Machine-readable JSON (`--json`) and GitHub Code Scanning SARIF 2.1.0 (`--sarif`) outputs, plus optional PDF export via WeasyPrint.
 - **Fault-Tolerant Execution**
   - Unavailable or disabled modules (e.g., Docker not running, Proxmox unreachable, or host timeouts) log a clear warning and allow the remaining audit modules to complete.
 
@@ -56,6 +56,7 @@ AegisInfra/
 ├── scanner/
 │   ├── __init__.py
 │   ├── network.py           # Concurrent TCP port scanner & banner grabber
+│   ├── tls_audit.py         # TLS/SSL certificate & protocol auditor
 │   ├── docker_audit.py      # Docker container & image security auditor
 │   └── proxmox_audit.py     # Proxmox VE cluster, node, VM & LXC auditor
 ├── remediator/
@@ -63,7 +64,8 @@ AegisInfra/
 │   └── fixer.py             # Interactive & dry-run auto-remediation engine
 ├── reporter/
 │   ├── __init__.py
-│   ├── generator.py         # Jinja2 HTML renderer & optional WeasyPrint PDF exporter
+│   ├── diff.py              # Drift detection between JSON reports
+│   ├── generator.py         # HTML, JSON, SARIF 2.1.0 & optional PDF exporter
 │   └── template.html        # Standalone offline-ready HTML report template
 └── tests/                   # pytest unit test suite
 ```
@@ -111,6 +113,8 @@ python start.py
 - `--check-only` — Run auto-setup, self-checks, and `pytest` without running the live audit.
 - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
 - `--json` — Export a machine-readable `.json` report alongside the `.html` report.
+- `--sarif` — Export a SARIF 2.1.0 `.sarif` report for GitHub Code Scanning.
+- `--baseline` `PATH` — Compare scan results against a previous JSON report to display drift.
 - `--no-browser` — Do not automatically open the generated HTML report in the default browser.
 - `--fix` — Interactively review and apply safe automated fixes after scanning (always prompts for confirmation).
 - `--dry-run` — Preview safe remediation commands and API calls without modifying anything.
@@ -136,8 +140,14 @@ python main.py [COMMAND] [OPTIONS]
   - `--config`, `-c` `PATH` — Path to YAML config file (default: `config.yaml`).
   - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
   - `--json` — Export a machine-readable `.json` report alongside the `.html` report.
+  - `--sarif` — Export a SARIF 2.1.0 `.sarif` report for GitHub Code Scanning.
+  - `--baseline` `PATH` — Compare scan results against a baseline JSON report to display drift.
   - `--output`, `-o` `PATH` — Override the `output_dir` defined in `config.yaml`.
   - `--fail-on` `SEVERITY` — Exit with code `2` if any unfixed finding meets or exceeds `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`.
+
+- `diff <BASELINE_JSON> <CURRENT_JSON>`  
+  Compares two JSON reports and lists newly introduced and resolved findings.
+  - `--json-out` `PATH` — Write the structured drift comparison to a JSON file.
 
 ### Examples
 
@@ -145,11 +155,14 @@ python main.py [COMMAND] [OPTIONS]
 # Run scan with default config.yaml
 python main.py scan
 
-# Use a custom config file and export HTML, JSON, and PDF
-python main.py scan --config prod.yaml --json --pdf
+# Use a custom config file and export HTML, JSON, SARIF, and PDF
+python main.py scan --config prod.yaml --json --sarif --pdf
 
 # Save reports to a specific directory and enforce a CI policy gate
 python main.py scan -o /tmp/aegis-reports --json --fail-on HIGH --non-interactive
+
+# Compare two historical JSON reports for drift
+python main.py diff reports/aegis_report_old.json reports/aegis_report_new.json
 ```
 
 ---
@@ -201,6 +214,7 @@ proxmox:
 Reports are written to `output_dir` (default `./reports/`) with timestamped filenames:
 - `aegis_report_YYYYMMDD_HHMMSS.html`
 - `aegis_report_YYYYMMDD_HHMMSS.json` (when `--json` or `generate_json: true` is set)
+- `aegis_report_YYYYMMDD_HHMMSS.sarif` (when `--sarif` or `generate_sarif: true` is set)
 - `aegis_report_YYYYMMDD_HHMMSS.pdf` (when `--pdf` or `generate_pdf: true` is set)
 
 ---

@@ -8,6 +8,8 @@ general:
   generate_pdf: false
   # Set to true to also export a machine-readable JSON report
   generate_json: false
+  # Set to true to also export a SARIF 2.1.0 report for GitHub Code Scanning
+  generate_sarif: false
 
 network:
   enabled: true
@@ -44,6 +46,23 @@ network:
   # Maximum concurrent threads for scanning
   max_workers: 50
 
+tls:
+  enabled: false
+  # List of IP addresses, hostnames, or CIDR subnets to probe for TLS/SSL posture
+  targets:
+    - "127.0.0.1"
+  # TLS ports to inspect for certificate expiration, trust, and deprecated protocols
+  ports:
+    - 443
+    - 8443
+    - 8006
+    - 2376
+  timeout: 2.0
+  max_workers: 20
+  # Warn when certificates expire within warn_days (MEDIUM) or critical_days (HIGH)
+  warn_days: 30
+  critical_days: 14
+
 docker:
   enabled: true
   # Unix socket (Linux/macOS): "unix:///var/run/docker.sock"
@@ -68,3 +87,13 @@ proxmox:
   token_value: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
   # Set to true if using a valid trusted TLS certificate
   verify_ssl: false
+
+# Optional suppression rules for accepted risks or known false positives.
+# Example:
+# suppressions:
+#   - category: "Network"
+#     target: "127.0.0.1:22"
+#     title: "SSH Service Detected"
+#     reason: "Hardened key-only SSH on internal management host"
+#     expires: "2027-12-31"
+suppressions: []

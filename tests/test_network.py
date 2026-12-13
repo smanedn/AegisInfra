@@ -1,6 +1,5 @@
 """Unit tests for scanner/network.py."""
 
-import socket
 from unittest.mock import MagicMock, patch
 
 from rich.console import Console
@@ -26,7 +25,7 @@ def test_network_scan_classifies_ports_and_handles_timeouts() -> None:
             sock.recv.return_value = b"SSH-2.0-OpenSSH_9.6"
             return sock
         if port == 443:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
         raise OSError("Connection refused")
 
     cfg = {

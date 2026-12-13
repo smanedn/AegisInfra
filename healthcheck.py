@@ -8,7 +8,6 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -47,7 +46,7 @@ def _check_required_packages() -> list[CheckResult]:
 
 def _check_weasyprint() -> tuple[CheckResult, bool]:
     try:
-        import weasyprint  # type: ignore[import-untyped]
+        import weasyprint
 
         _ = weasyprint.__version__
         return CheckResult("Optional: weasyprint", "PASS", "Available with system libraries"), True
@@ -78,8 +77,9 @@ def _check_config_template() -> CheckResult:
         return CheckResult("Config: config.example.yaml", "FAIL", "Top-level YAML is not a mapping")
 
     expected_sections = {
-        "general": ("output_dir", "generate_pdf", "generate_json"),
+        "general": ("output_dir", "generate_pdf", "generate_json", "generate_sarif"),
         "network": ("enabled", "targets", "ports", "timeout", "max_workers"),
+        "tls": ("enabled", "targets", "ports", "timeout", "max_workers", "warn_days", "critical_days"),
         "docker": ("enabled", "socket_url", "include_stopped", "max_image_age_days"),
         "proxmox": ("enabled", "host", "port", "user", "token_name", "token_value", "verify_ssl"),
     }
@@ -107,11 +107,13 @@ def _check_module_imports() -> list[CheckResult]:
         "models",
         "scanner",
         "scanner.network",
+        "scanner.tls_audit",
         "scanner.docker_audit",
         "scanner.proxmox_audit",
         "remediator",
         "remediator.fixer",
         "reporter",
+        "reporter.diff",
         "reporter.generator",
         "main",
         "start",
@@ -188,10 +190,11 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
 
         from models import AuditReport
         from remediator.fixer import run_remediation
-        from reporter.generator import generate_json_report, generate_report
+        from reporter.generator import generate_json_report, generate_report, generate_sarif_report
         from scanner.docker_audit import run_docker_audit
         from scanner.network import run_network_scan
         from scanner.proxmox_audit import run_proxmox_audit
+        from scanner.tls_audit import run_tls_audit
     except Exception as exc:
         return CheckResult("E2E Mocked Dry Run", "FAIL", f"Missing required modules: {exc}")
 
@@ -205,16 +208,27 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             sock = MagicMock()
             sock.__enter__.return_value = sock
             sock.__exit__.return_value = False
-            sock.recv.return_value = f"{xss_banner} HTTP/1.1 200 OK".encode("utf-8")
+            sock.recv.return_value = f"{xss_banner} HTTP/1.1 200 OK".encode()
             return sock
         raise OSError("Connection refused")
 
     mock_docker_client = _build_mock_docker_client()
     mock_proxmox_client = _build_mock_proxmox_client()
 
+    def fake_probe_tls(host: str, port: int, timeout: float) -> dict[str, object]:
+        return {
+            "host": host,
+            "port": port,
+            "protocol": "TLSv1.1",
+            "cert": {"notAfter": "Jan 01 00:00:00 2020 GMT"},
+            "trusted": False,
+            "verify_error": "certificate has expired",
+        }
+
     try:
         with (
             patch("scanner.network.socket.create_connection", side_effect=fake_create_connection),
+            patch("scanner.tls_audit._probe_tls", side_effect=fake_probe_tls),
             patch("docker.DockerClient", return_value=mock_docker_client),
             patch("proxmoxer.ProxmoxAPI", return_value=mock_proxmox_client),
         ):
@@ -222,8 +236,17 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
                 {"enabled": True, "targets": ["127.0.0.1"], "ports": [80, 443], "timeout": 0.5, "max_workers": 4},
                 console=silent_console,
             )
+            tls_findings = run_tls_audit(
+                {"enabled": True, "targets": ["127.0.0.1"], "ports": [443], "timeout": 0.5, "max_workers": 2},
+                console=silent_console,
+            )
             docker_findings = run_docker_audit(
-                {"enabled": True, "socket_url": "unix:///var/run/docker.sock", "include_stopped": False, "max_image_age_days": 90},
+                {
+                    "enabled": True,
+                    "socket_url": "unix:///var/run/docker.sock",
+                    "include_stopped": False,
+                    "max_image_age_days": 90,
+                },
                 console=silent_console,
             )
             proxmox_findings = run_proxmox_audit(
@@ -240,15 +263,15 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             )
 
         report = AuditReport(timestamp="2026-01-01 00:00:00 UTC", hostname="healthcheck-host")
-        for finding in [*net_findings, *docker_findings, *proxmox_findings]:
+        for finding in [*net_findings, *tls_findings, *docker_findings, *proxmox_findings]:
             report.add_finding(finding)
 
         categories = {f.category for f in report.findings}
-        if not {"Network", "Docker", "Proxmox"}.issubset(categories):
+        if not {"Network", "TLS", "Docker", "Proxmox"}.issubset(categories):
             return CheckResult(
                 "E2E Mocked Dry Run",
                 "FAIL",
-                f"Expected Network, Docker, Proxmox findings; got {sorted(categories)}",
+                f"Expected Network, TLS, Docker, Proxmox findings; got {sorted(categories)}",
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -267,22 +290,31 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "Unescaped XSS payload detected in HTML output")
 
             if "&lt;script&gt;" not in html_content or "&lt;img src=x onerror=alert(1)&gt;" not in html_content:
-                return CheckResult("E2E Mocked Dry Run", "FAIL", "Expected escaped XSS payloads not found in HTML output")
+                return CheckResult(
+                    "E2E Mocked Dry Run",
+                    "FAIL",
+                    "Expected escaped XSS payloads not found in HTML output",
+                )
 
             if weasyprint_ok:
                 if pdf_path is None or not pdf_path.exists() or pdf_path.stat().st_size == 0:
                     return CheckResult("E2E Mocked Dry Run", "FAIL", "PDF report was not generated or is empty")
 
-            json_path = generate_json_report(
-                report=report,
-                output_dir=tmp_dir,
-                stamp=html_path.stem.removeprefix("aegis_report_"),
-            )
+            stamp = html_path.stem.removeprefix("aegis_report_")
+            json_path = generate_json_report(report=report, output_dir=tmp_dir, stamp=stamp)
             if not json_path.exists() or json_path.stat().st_size == 0:
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report was not generated or is empty")
             json_data = json.loads(json_path.read_text(encoding="utf-8"))
             if json_data.get("metadata", {}).get("total_findings") != len(report.findings):
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report finding count mismatch")
+
+            sarif_path = generate_sarif_report(report=report, output_dir=tmp_dir, stamp=stamp)
+            if not sarif_path.exists() or sarif_path.stat().st_size == 0:
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "SARIF report was not generated or is empty")
+            sarif_data = json.loads(sarif_path.read_text(encoding="utf-8"))
+            sarif_results = sarif_data.get("runs", [{}])[0].get("results", [])
+            if sarif_data.get("version") != "2.1.0" or len(sarif_results) != len(report.findings):
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "SARIF 2.1.0 validation failed")
 
             dry_logs = run_remediation(
                 report=report,
@@ -294,13 +326,17 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             if not dry_logs or any(log.status != "DRY_RUN" for log in dry_logs):
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "Dry-run remediation verification failed")
             if (Path(tmp_dir) / "docker-compose.override.yml").exists():
-                return CheckResult("E2E Mocked Dry Run", "FAIL", "Dry-run unexpectedly wrote docker-compose.override.yml")
+                return CheckResult(
+                    "E2E Mocked Dry Run",
+                    "FAIL",
+                    "Dry-run unexpectedly wrote docker-compose.override.yml",
+                )
 
         pdf_note = " + PDF verified" if weasyprint_ok else " (PDF skipped)"
         return CheckResult(
             "E2E Mocked Dry Run",
             "PASS",
-            f"{len(report.findings)} findings rendered; HTML + JSON{pdf_note}; dry-run & XSS escaping verified",
+            f"{len(report.findings)} findings rendered; HTML + JSON + SARIF{pdf_note}; dry-run & XSS escaping verified",
         )
     except Exception as exc:
         return CheckResult("E2E Mocked Dry Run", "FAIL", f"Unexpected error: {exc}")

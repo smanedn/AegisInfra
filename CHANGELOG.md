@@ -5,6 +5,21 @@ All notable changes to **AegisInfra** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+### Added
+- **TLS/SSL Auditor (`scanner/tls_audit.py`)**: Pure-stdlib auditing for expired/expiring certificates, untrusted/self-signed chains, and deprecated TLS protocols (`SSLv3`, `TLSv1`, `TLSv1.1`).
+- **Advanced Docker Hardening (`scanner/docker_audit.py`, `remediator/fixer.py`)**: Added checks for dangerous Linux capabilities (`SYS_ADMIN`, `SYS_PTRACE`, etc.), plaintext secret environment variable names, missing `no-new-privileges`, and unbounded container memory, with Compose override remediation support.
+- **Suppression Rules (`models.py`, `reporter/generator.py`, `reporter/template.html`)**: Configurable `suppressions` in `config.yaml` with `category`, `target` glob, `title`, `fix_id`, `reason`, and `expires` date, excluded from security score and `--fail-on` gates while remaining auditable in HTML/JSON/SARIF outputs.
+- **Drift Detection (`reporter/diff.py`, `main.py diff`, `--baseline`)**: Compare historical JSON reports via `python main.py diff <old.json> <new.json>` or `scan --baseline <old.json>` to highlight new/resolved findings and score deltas.
+- **Machine-Readable JSON & SARIF 2.1.0 Exports (`--json`, `--sarif`)** and **CI Policy Gate (`--fail-on`)**: Export structured JSON and GitHub Code Scanning SARIF 2.1.0 reports, and fail CI builds (`exit 2`) when unfixed active findings meet or exceed a severity threshold.
+- **Static Analysis CI**: Added `ruff` and `mypy` configuration and GitHub Actions CI checks.
+
+### Fixed
+- Added missing `MEDIUM` port classification rule for port `9090` and hardened network port parsing against invalid entries.
+- Fixed Proxmox `firewall=0` key duplication during guest interface remediation and redacted API token secrets from remediation error logs.
+- Fixed Docker Compose wildcard port override generation and scoped `FIXED` status badges strictly to services included in the override.
+
 ## [1.0.0] - 2026-11-19
 
 ### Added

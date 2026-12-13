@@ -1,6 +1,8 @@
 """Unit tests for models.py."""
 
-from models import AuditReport, Finding, RemediationLog, Severity
+from datetime import date
+
+from models import AuditReport, Finding, RemediationLog, Severity, apply_suppressions
 
 
 def test_audit_report_summary_and_sorting() -> None:
@@ -119,3 +121,58 @@ def test_model_to_dict_serialization() -> None:
     assert rep_dict["summary"]["CRITICAL"] == 1
     assert len(rep_dict["findings"]) == 1
     assert len(rep_dict["remediations"]) == 1
+
+
+def test_apply_suppressions_handles_matching_expiration_and_validation() -> None:
+    report = AuditReport(timestamp="2026-01-01 00:00:00 UTC", hostname="node-01")
+    report.add_finding(
+        Finding(
+            category="Network",
+            target="127.0.0.1:22",
+            title="SSH Service Detected",
+            description="Port 22 open",
+            severity=Severity.INFO,
+            remediation="Use keys",
+        )
+    )
+    report.add_finding(
+        Finding(
+            category="Docker",
+            target="legacy-ct",
+            title="Privileged Mode",
+            description="Privileged",
+            severity=Severity.CRITICAL,
+            remediation="Disable privileged",
+            fix_id="docker.privileged",
+        )
+    )
+
+    rules = [
+        {
+            "category": "Network",
+            "target": "127.0.0.1:*",
+            "title": "ssh service",
+            "reason": "Expected management SSH",
+            "expires": "2027-01-01",
+        },
+        {
+            "category": "Docker",
+            "fix_id": "docker.privileged",
+            "reason": "Expired exception",
+            "expires": "2025-01-01",
+        },
+        {
+            "category": "Docker",
+            "target": "anything",
+        },
+        {
+            "reason": "No match fields",
+        },
+    ]
+
+    count, warnings = apply_suppressions(report, rules, today=date(2026, 6, 1))
+    assert count == 1
+    assert len(warnings) == 3
+    assert report.findings[0].suppressed is True
+    assert report.findings[0].suppression_reason == "Expected management SSH"
+    assert report.findings[1].suppressed is False

@@ -290,7 +290,7 @@ def _grab_banner(sock: socket.socket, host: str, port: int, timeout: float) -> s
         data = sock.recv(1024)
         if data:
             return _sanitize_banner(data)
-    except (socket.timeout, OSError):
+    except (TimeoutError, OSError):
         pass
 
     if port in _HTTP_PROBE_PORTS:
@@ -311,7 +311,7 @@ def _grab_banner(sock: socket.socket, host: str, port: int, timeout: float) -> s
                 )
                 combined = first_line + (b" | " + server_header if server_header else b"")
                 return _sanitize_banner(combined)
-        except (socket.timeout, OSError):
+        except (TimeoutError, OSError):
             pass
 
     return ""
@@ -324,7 +324,7 @@ def _scan_port(host: str, port: int, timeout: float) -> tuple[str, int, str] | N
             sock.settimeout(timeout)
             banner = _grab_banner(sock, host, port, timeout)
             return (host, port, banner)
-    except (socket.timeout, OSError):
+    except (TimeoutError, OSError):
         return None
 
 

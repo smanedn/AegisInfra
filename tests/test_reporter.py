@@ -6,7 +6,12 @@ from pathlib import Path
 from rich.console import Console
 
 from models import AuditReport, Finding, RemediationLog, Severity
-from reporter.generator import count_unfixed_at_or_above, generate_json_report, generate_report
+from reporter.generator import (
+    count_unfixed_at_or_above,
+    generate_json_report,
+    generate_report,
+    generate_sarif_report,
+)
 
 
 def test_generate_report_renders_and_escapes_xss(tmp_path: Path) -> None:
@@ -84,7 +89,51 @@ def test_generate_json_report_schema_and_policy_count(tmp_path: Path) -> None:
     assert data["metadata"]["total_findings"] == 2
     assert data["score"]["has_applied_fixes"] is True
     assert data["score"]["before_remediation"] < data["score"]["current"]
-    assert data["fix_summary"] == {"FIXED": 1, "FIX AVAILABLE": 0, "MANUAL REVIEW": 1}
+    assert data["fix_summary"] == {"FIXED": 1, "FIX AVAILABLE": 0, "MANUAL REVIEW": 1, "SUPPRESSED": 0}
     assert data["findings"][0]["fix_status"] == "FIXED"
     assert data["findings"][1]["fix_status"] == "MANUAL REVIEW"
     assert len(data["remediations"]) == 1
+
+
+def test_suppressed_findings_excluded_from_score_and_sarif_export(tmp_path: Path) -> None:
+    report = AuditReport(timestamp="2026-01-01 00:00:00 UTC", hostname="sarif-host")
+    report.add_finding(
+        Finding(
+            category="Network",
+            target="127.0.0.1:23",
+            title="Telnet Open",
+            description="Cleartext telnet",
+            severity=Severity.CRITICAL,
+            remediation="Disable telnet",
+            suppressed=True,
+            suppression_reason="Isolated lab test",
+        )
+    )
+    report.add_finding(
+        Finding(
+            category="TLS",
+            target="127.0.0.1:443",
+            title="Deprecated TLS Protocol Supported",
+            description="TLSv1.1 negotiated",
+            severity=Severity.HIGH,
+            remediation="Use TLS 1.2+",
+        )
+    )
+
+    assert count_unfixed_at_or_above(report, Severity.CRITICAL) == 0
+    assert count_unfixed_at_or_above(report, Severity.HIGH) == 1
+
+    json_path = generate_json_report(report=report, output_dir=tmp_path, stamp="20260101_000001")
+    json_data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert json_data["score"]["current"] == 85
+    assert json_data["fix_summary"]["SUPPRESSED"] == 1
+
+    sarif_path = generate_sarif_report(report=report, output_dir=tmp_path, stamp="20260101_000001")
+    assert sarif_path.name == "aegis_report_20260101_000001.sarif"
+    sarif_data = json.loads(sarif_path.read_text(encoding="utf-8"))
+    assert sarif_data["version"] == "2.1.0"
+    results = sarif_data["runs"][0]["results"]
+    assert len(results) == 2
+    assert results[0]["level"] == "error"
+    assert results[0]["suppressions"][0]["justification"] == "Isolated lab test"
+    assert "suppressions" not in results[1]

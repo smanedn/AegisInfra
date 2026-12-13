@@ -22,7 +22,8 @@ from healthcheck import (
     _check_weasyprint,
     _run_mocked_e2e,
 )
-from main import _load_config, scan as run_real_scan
+from main import _load_config
+from main import scan as run_real_scan
 from models import __version__
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -99,7 +100,9 @@ def _run_self_checks(config_path: Path) -> None:
         if exit_code == 0:
             _print_check_line(CheckResult("Automated Test Suite (pytest)", "PASS", "All tests passed (0 failures)"))
         else:
-            _print_check_line(CheckResult("Automated Test Suite (pytest)", "FAIL", f"pytest exited with code {exit_code}"))
+            _print_check_line(
+                CheckResult("Automated Test Suite (pytest)", "FAIL", f"pytest exited with code {exit_code}")
+            )
             console.print(buf.getvalue())
             console.print("\n[bold red]Aborting:[/bold red] Automated test suite failed.")
             raise typer.Exit(code=1)
@@ -160,6 +163,11 @@ def start(
         "--json",
         help="Export a machine-readable JSON report alongside the HTML report.",
     ),
+    sarif_report: bool = typer.Option(
+        False,
+        "--sarif",
+        help="Export a SARIF 2.1.0 report alongside the HTML report.",
+    ),
     no_browser: bool = typer.Option(
         False,
         "--no-browser",
@@ -183,7 +191,13 @@ def start(
     fail_on: str | None = typer.Option(
         None,
         "--fail-on",
-        help="Exit with code 2 if any unfixed finding meets or exceeds this severity (CRITICAL, HIGH, MEDIUM, LOW, INFO).",
+        help="Exit with code 2 if any unfixed finding meets or exceeds this severity "
+        "(CRITICAL, HIGH, MEDIUM, LOW, INFO).",
+    ),
+    baseline: Path | None = typer.Option(
+        None,
+        "--baseline",
+        help="Compare scan results against a baseline JSON report to display drift.",
     ),
 ) -> None:
     """Auto-setup config, verify environment & tests, and run the AegisInfra audit."""
@@ -210,11 +224,13 @@ def start(
         config=config,
         pdf=pdf,
         json_report=json_report,
+        sarif_report=sarif_report,
         output=None,
         fix=fix,
         dry_run=dry_run,
         non_interactive=non_interactive,
         fail_on=fail_on,
+        baseline=baseline,
     )
 
     if not no_browser and html_path is not None and html_path.exists():

@@ -55,3 +55,48 @@ def test_docker_audit_handles_unreachable_daemon_gracefully() -> None:
         findings = run_docker_audit(cfg, console=Console(quiet=True))
 
     assert findings == []
+
+
+def test_docker_audit_detects_caps_env_secrets_no_new_privs_and_memory() -> None:
+    secret_val = "s3cr3t-value-never-leak"
+    container = MagicMock()
+    container.name = "hardening-test"
+    container.short_id = "def5678"
+    container.attrs = {
+        "HostConfig": {
+            "Privileged": False,
+            "NetworkMode": "bridge",
+            "PidMode": "bridge",
+            "CapAdd": ["SYS_ADMIN", "NET_BIND_SERVICE"],
+            "SecurityOpt": [],
+            "Memory": 0,
+        },
+        "Config": {
+            "User": "1000:1000",
+            "Env": [f"DB_PASSWORD={secret_val}", "APP_ENV=prod", "EMPTY_TOKEN="],
+        },
+        "Mounts": [],
+        "NetworkSettings": {"Ports": {}},
+    }
+
+    client = MagicMock()
+    client.ping.return_value = True
+    client.containers.list.return_value = [container]
+    client.images.list.return_value = []
+
+    cfg = {"enabled": True, "socket_url": "unix:///var/run/docker.sock"}
+    with patch("docker.DockerClient", return_value=client):
+        findings = run_docker_audit(cfg, console=Console(quiet=True))
+
+    by_title = {f.title: f for f in findings}
+    assert by_title["Dangerous Linux Capabilities Added"].severity == Severity.HIGH
+    assert "SYS_ADMIN" in by_title["Dangerous Linux Capabilities Added"].description
+
+    env_finding = by_title["Potential Secrets Exposed in Container Environment"]
+    assert env_finding.severity == Severity.HIGH
+    assert "DB_PASSWORD" in env_finding.description
+    assert secret_val not in env_finding.description
+    assert "EMPTY_TOKEN" not in env_finding.description
+
+    assert by_title["Container Missing 'no-new-privileges' Security Option"].severity == Severity.LOW
+    assert by_title["Container Has No Memory Limit Configured"].severity == Severity.INFO
