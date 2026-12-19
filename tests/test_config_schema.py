@@ -43,14 +43,16 @@ def test_missing_env_var_and_invalid_schema_rejected(monkeypatch: pytest.MonkeyP
 
 
 def test_cli_validate_config_command(tmp_path: Path) -> None:
-    valid_cfg = tmp_path / "valid.yaml"
+    nested_dir = tmp_path / "subdir_with_long_name_for_wrap_test"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+    valid_cfg = nested_dir / "valid.yaml"
     valid_cfg.write_text("network:\n  enabled: true\n", encoding="utf-8")
     res_ok = runner.invoke(app, ["validate-config", "-c", str(valid_cfg)])
     assert res_ok.exit_code == 0, res_ok.output
-    assert "is valid" in res_ok.output
+    assert "is valid" in " ".join(res_ok.output.split())
 
-    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg = nested_dir / "bad.yaml"
     bad_cfg.write_text("network:\n  timeout: -5\n", encoding="utf-8")
     res_bad = runner.invoke(app, ["validate-config", "-c", str(bad_cfg)])
     assert res_bad.exit_code == 1
-    assert "Invalid configuration" in res_bad.output
+    assert "Invalid configuration" in " ".join(res_bad.output.split())

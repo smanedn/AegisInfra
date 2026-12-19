@@ -239,7 +239,7 @@ def validate_config_command(
         registry.load_local_plugins(str(cfg["plugins_dir"]))
     enabled = [spec.key for spec in registry.list_specs() if (cfg.get(spec.key) or {}).get("enabled")]
     console.print(
-        f"[bold green]Configuration '{config}' is valid.[/bold green] "
+        f"[bold green]Configuration is valid:[/bold green] {config}\n"
         f"Enabled scanner(s): {', '.join(enabled) if enabled else 'none'}."
     )
 

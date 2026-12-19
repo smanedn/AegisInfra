@@ -98,7 +98,7 @@ def test_cli_scan_fail_on_gate(tmp_path: Path) -> None:
             ["scan", "-c", str(cfg_path), "-o", str(out_dir), "--fail-on", "HIGH", "--non-interactive"],
         )
     assert res_fail.exit_code == 2
-    assert "Policy gate failed" in res_fail.output
+    assert "Policy gate failed" in " ".join(res_fail.output.split())
 
     with (
         patch("main.run_network_scan", return_value=medium_finding),
@@ -119,7 +119,7 @@ def test_cli_scan_fail_on_invalid_severity(tmp_path: Path) -> None:
         ["scan", "-c", str(cfg_path), "--fail-on", "BOGUS", "--non-interactive"],
     )
     assert result.exit_code == 1
-    assert "Invalid --fail-on severity" in result.output
+    assert "Invalid --fail-on severity" in " ".join(result.output.split())
 
 
 def test_cli_scan_sarif_baseline_and_suppressions_gate(tmp_path: Path) -> None:
@@ -190,7 +190,7 @@ def test_cli_scan_sarif_baseline_and_suppressions_gate(tmp_path: Path) -> None:
         )
 
     assert result.exit_code == 0, result.output
-    assert "Drift Detection Summary" in result.output
+    assert "Drift Detection Summary" in " ".join(result.output.split())
     assert len(list(out_dir.glob("aegis_report_*.sarif"))) == 1
 
 

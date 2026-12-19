@@ -109,9 +109,10 @@ def test_cli_save_history_baseline_latest_and_history_command(tmp_path: Path) ->
             ["scan", "-c", str(cfg_path), "--save-history", "--baseline", "latest", "--non-interactive"],
         )
     assert res2.exit_code == 0, res2.output
-    assert "Drift Detection Summary" in res2.output
-    assert "Resolved Findings" in res2.output
+    norm_res2 = " ".join(res2.output.split())
+    assert "Drift Detection Summary" in norm_res2
+    assert "Resolved Findings" in norm_res2
 
     hist_res = runner.invoke(app, ["history", "--db", str(db_path)])
     assert hist_res.exit_code == 0, hist_res.output
-    assert "Audit History (2 runs)" in hist_res.output
+    assert "Audit History (2 runs)" in " ".join(hist_res.output.split())
