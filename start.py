@@ -173,6 +173,16 @@ def start(
         "--no-browser",
         help="Do not automatically open the generated HTML report in the default browser.",
     ),
+    only: str | None = typer.Option(
+        None,
+        "--only",
+        help="Comma-separated scanner keys to run (e.g., network,tls,docker).",
+    ),
+    skip: str | None = typer.Option(
+        None,
+        "--skip",
+        help="Comma-separated scanner keys to skip (e.g., proxmox,host).",
+    ),
     fix: bool = typer.Option(
         False,
         "--fix",
@@ -194,10 +204,25 @@ def start(
         help="Exit with code 2 if any unfixed finding meets or exceeds this severity "
         "(CRITICAL, HIGH, MEDIUM, LOW, INFO).",
     ),
-    baseline: Path | None = typer.Option(
+    baseline: str | None = typer.Option(
         None,
         "--baseline",
-        help="Compare scan results against a baseline JSON report to display drift.",
+        help="Compare scan results against a baseline JSON report path or 'latest' from history.",
+    ),
+    save_history: bool = typer.Option(
+        False,
+        "--save-history",
+        help="Save scan snapshot to the local SQLite history database.",
+    ),
+    notify: bool = typer.Option(
+        False,
+        "--notify",
+        help="Dispatch configured webhook notifications when findings meet min_severity.",
+    ),
+    dry_run_notify: bool = typer.Option(
+        False,
+        "--dry-run-notify",
+        help="Preview webhook notification payloads without sending HTTP requests.",
     ),
 ) -> None:
     """Auto-setup config, verify environment & tests, and run the AegisInfra audit."""
@@ -226,11 +251,16 @@ def start(
         json_report=json_report,
         sarif_report=sarif_report,
         output=None,
+        only=only,
+        skip=skip,
         fix=fix,
         dry_run=dry_run,
         non_interactive=non_interactive,
         fail_on=fail_on,
         baseline=baseline,
+        save_history=save_history,
+        notify=notify,
+        dry_run_notify=dry_run_notify,
     )
 
     if not no_browser and html_path is not None and html_path.exists():

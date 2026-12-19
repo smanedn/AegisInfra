@@ -5,6 +5,22 @@ All notable changes to **AegisInfra** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-18
+
+### Added
+- **Pydantic v2 Config Validation & Secret Interpolation (`config_schema.py`, `main.py validate-config`)**: Strict validation of `config.yaml` with `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation so API tokens and webhook secrets do not need to be stored in plaintext on disk.
+- **Modular Scanner Registry & Plugin Loader (`scanner/registry.py`)**: Dynamic scanner registration with `--only` / `--skip` CLI filters and local `plugins_dir` loading.
+- **Host & SSH Hardening Auditor (`scanner/host_audit.py`)**: Parses `sshd_config` and `Include` drop-ins (`PermitEmptyPasswords`, `PermitRootLogin`, `PasswordAuthentication`, `X11Forwarding`, `MaxAuthTries`), sensitive POSIX file permissions, and UFW firewall status.
+- **HTTP Security Headers & Exposure Auditor (`scanner/http_audit.py`)**: Checks HTTP → HTTPS redirects, HSTS, CSP, `X-Content-Type-Options`, `X-Frame-Options`, version disclosure, cookie attributes (`Secure`/`HttpOnly`/`SameSite`), and optional sensitive path exposure (`/.env`, `/.git/HEAD`, `/metrics`).
+- **Stable Rule IDs & Compliance Mapping (`scanner/standards.py`)**: Assigns deterministic rule IDs (`NET-*`, `TLS-*`, `HTTP-*`, `DOC-*`, `PVE-*`, `HOST-*`) and maps findings to CIS Benchmark and OWASP Top 10 2021 controls across HTML, JSON v2.0, and SARIF 2.1.0 outputs, plus `rule_id` matching in `suppressions`.
+- **Local SQLite History Store (`storage/history.py`, `main.py history`, `--save-history`, `--baseline latest`)**: Tracks audit runs and security scores over time with automatic baseline comparison.
+- **Webhook Notifications (`notifier/webhook.py`, `--notify`, `--dry-run-notify`)**: Sends severity-gated alerts to Discord, Slack, ntfy, and generic JSON endpoints with URL token redaction.
+- **HTML Dashboard v2 & Extended Remediations (`reporter/template.html`, `remediator/fixer.py`)**: Added Light/Dark mode toggle, inline SVG category breakdown & trend sparkline, compliance badges, and non-destructive `99-aegis-ssh-hardening.conf` / `aegis-security-headers.conf` remediation generators.
+
+### Changed
+- Upgraded JSON report `schema_version` from `"1.0"` to `"2.0"` (with `compliance_summary`, `rule_id`, and `standards`; `diff` remains backwards-compatible with v1.0).
+- Added explicit `pydantic>=2.5.3` dependency in `requirements.txt` and `pyproject.toml`.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

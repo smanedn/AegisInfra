@@ -83,15 +83,18 @@ def test_generate_json_report_schema_and_policy_count(tmp_path: Path) -> None:
     assert json_path.name == "aegis_report_20260101_000000.json"
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
-    assert data["schema_version"] == "1.0"
+    assert data["schema_version"] == "2.0"
     assert data["tool"]["name"] == "AegisInfra"
     assert data["metadata"]["hostname"] == "json-host"
     assert data["metadata"]["total_findings"] == 2
     assert data["score"]["has_applied_fixes"] is True
     assert data["score"]["before_remediation"] < data["score"]["current"]
     assert data["fix_summary"] == {"FIXED": 1, "FIX AVAILABLE": 0, "MANUAL REVIEW": 1, "SUPPRESSED": 0}
+    assert data["compliance_summary"] == {"CIS-Linux-3.5": 1}
     assert data["findings"][0]["fix_status"] == "FIXED"
+    assert data["findings"][0]["rule_id"] == "DOC-003"
     assert data["findings"][1]["fix_status"] == "MANUAL REVIEW"
+    assert data["findings"][1]["rule_id"] == "NET-010"
     assert len(data["remediations"]) == 1
 
 
@@ -134,6 +137,22 @@ def test_suppressed_findings_excluded_from_score_and_sarif_export(tmp_path: Path
     assert sarif_data["version"] == "2.1.0"
     results = sarif_data["runs"][0]["results"]
     assert len(results) == 2
+    assert results[0]["ruleId"] == "NET-002"
     assert results[0]["level"] == "error"
     assert results[0]["suppressions"][0]["justification"] == "Isolated lab test"
     assert "suppressions" not in results[1]
+
+    html_path, _ = generate_report(
+        report=report,
+        output_dir=tmp_path,
+        generate_pdf=False,
+        console=Console(quiet=True),
+        score_history=[
+            {"timestamp": "2026-01-01", "score": 60},
+            {"timestamp": "2026-01-02", "score": 85},
+        ],
+    )
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "Security Score Trend (Last 2 Runs)" in html_text
+    assert "<polyline" in html_text
+    assert "Compliance Controls Flagged" in html_text

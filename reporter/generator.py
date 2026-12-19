@@ -12,6 +12,7 @@ from jinja2 import Environment, FileSystemLoader
 from rich.console import Console
 
 from models import SEVERITY_ORDER, AuditReport, Finding, RemediationLog, Severity, __version__
+from scanner.standards import compute_compliance_summary, enrich_findings
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent
 _TEMPLATE_NAME = "template.html"
@@ -46,6 +47,8 @@ def _cli_snippet_for_finding(finding: Finding) -> str:
         "docker.dangerous_caps": "python main.py scan --fix  # drops all Linux capabilities in override",
         "docker.no_new_privileges": "python main.py scan --fix  # sets security_opt: no-new-privileges:true",
         "docker.prune_images": "docker image prune -f",
+        "host.ssh_hardening": "python main.py scan --fix  # generates 99-aegis-ssh-hardening.conf",
+        "http.security_headers": "python main.py scan --fix  # generates aegis-security-headers.conf",
         "proxmox.cluster_firewall": "pvesh set /cluster/firewall/options -enable 1",
         "proxmox.node_firewall": f"pvesh set /nodes/{finding.target.removeprefix('node/')}/firewall/options -enable 1",
         "proxmox.guest_firewall": "python main.py scan --fix  # enables firewall=1 via Proxmox API",
@@ -82,6 +85,10 @@ def _match_applied_remediation(
                 continue
             return log
         if finding.fix_id == "docker.prune_images" and log.target == "Docker Images":
+            return log
+        if finding.fix_id == "host.ssh_hardening" and log.target == "SSH Hardening":
+            return log
+        if finding.fix_id == "http.security_headers" and log.target == "HTTP Headers":
             return log
     return None
 
@@ -129,31 +136,38 @@ def _build_finding_views(
 
 
 def _compute_report_metrics(report: AuditReport) -> dict[str, Any]:
-    """Compute sorted findings, fix views, and before/after security scores."""
+    """Compute enriched findings, fix views, compliance counts, and security scores."""
+    enrich_findings(report.findings)
     summary = report.summary()
     sorted_findings = report.sorted_findings()
     finding_views, fix_counts = _build_finding_views(sorted_findings, report.remediations)
 
     active_summary = {sev: 0 for sev in summary}
     remaining_summary = {sev: 0 for sev in summary}
+    category_counts: dict[str, int] = {}
     for view in finding_views:
-        sev_key = view["finding"].severity.value
+        finding = view["finding"]
+        sev_key = finding.severity.value
         if view["fix_status"] != "SUPPRESSED":
             active_summary[sev_key] += 1
         if view["fix_status"] not in {"FIXED", "SUPPRESSED"}:
             remaining_summary[sev_key] += 1
+            category_counts[finding.category] = category_counts.get(finding.category, 0) + 1
 
     before_score, _, _ = _calculate_security_score(active_summary)
     has_applied_fixes = any(r.status == "APPLIED" for r in report.remediations)
     security_score, score_label, score_color = _calculate_security_score(
         remaining_summary if has_applied_fixes else active_summary
     )
+    compliance_summary = compute_compliance_summary(finding_views)
 
     return {
         "summary": summary,
         "sorted_findings": sorted_findings,
         "finding_views": finding_views,
         "fix_counts": fix_counts,
+        "category_counts": dict(sorted(category_counts.items())),
+        "compliance_summary": compliance_summary,
         "has_applied_fixes": has_applied_fixes,
         "before_score": before_score,
         "security_score": security_score,
@@ -178,7 +192,7 @@ def build_json_payload(report: AuditReport) -> dict[str, Any]:
     """Build the structured JSON report dictionary for export or baseline diffing."""
     metrics = _compute_report_metrics(report)
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "tool": {"name": "AegisInfra", "version": __version__},
         "metadata": {
             "hostname": report.hostname,
@@ -193,6 +207,7 @@ def build_json_payload(report: AuditReport) -> dict[str, Any]:
         },
         "summary": metrics["summary"],
         "fix_summary": metrics["fix_counts"],
+        "compliance_summary": metrics["compliance_summary"],
         "findings": [
             {
                 **view["finding"].to_dict(),
@@ -234,6 +249,7 @@ def generate_sarif_report(
     stamp: str | None = None,
 ) -> Path:
     """Write a SARIF 2.1.0 audit report suitable for GitHub Code Scanning."""
+    enrich_findings(report.findings)
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -252,7 +268,7 @@ def generate_sarif_report(
     results: list[dict[str, Any]] = []
 
     for finding in report.sorted_findings():
-        rule_id = _slugify_rule_id(finding.category, finding.title)
+        rule_id = finding.rule_id or _slugify_rule_id(finding.category, finding.title)
         if rule_id not in rules_by_id:
             rules_by_id[rule_id] = {
                 "id": rule_id,
@@ -260,7 +276,11 @@ def generate_sarif_report(
                 "shortDescription": {"text": finding.title},
                 "help": {"text": finding.remediation},
                 "defaultConfiguration": {"level": level_map.get(finding.severity, "note")},
-                "properties": {"category": finding.category, "severity": finding.severity.value},
+                "properties": {
+                    "category": finding.category,
+                    "severity": finding.severity.value,
+                    "standards": list(finding.standards),
+                },
             }
 
         result_entry: dict[str, Any] = {
@@ -278,6 +298,7 @@ def generate_sarif_report(
                 "category": finding.category,
                 "severity": finding.severity.value,
                 "fix_id": finding.fix_id,
+                "standards": list(finding.standards),
             },
         }
         if finding.suppressed:
@@ -311,11 +332,34 @@ def generate_sarif_report(
     return sarif_path
 
 
+def _build_sparkline_points(
+    score_history: list[dict[str, Any]],
+    width: int = 240,
+    height: int = 56,
+) -> str:
+    """Convert historical score points into an SVG polyline points string."""
+    if len(score_history) < 2:
+        return ""
+    pad_x = 6
+    pad_y = 6
+    usable_w = max(1, width - pad_x * 2)
+    usable_h = max(1, height - pad_y * 2)
+    count = len(score_history)
+    coords: list[str] = []
+    for idx, entry in enumerate(score_history):
+        x = pad_x + (idx * usable_w / (count - 1))
+        score_val = max(0, min(100, int(entry.get("score", 0))))
+        y = pad_y + usable_h * (1.0 - score_val / 100.0)
+        coords.append(f"{x:.1f},{y:.1f}")
+    return " ".join(coords)
+
+
 def generate_report(
     report: AuditReport,
     output_dir: str | Path,
     generate_pdf: bool = False,
     console: Console | None = None,
+    score_history: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, Path | None]:
     """Render an AuditReport to a standalone HTML file and optionally a PDF file.
 
@@ -324,6 +368,7 @@ def generate_report(
         output_dir: Directory where report files should be written.
         generate_pdf: Whether to also export a PDF using WeasyPrint.
         console: Optional Rich console for warnings.
+        score_history: Optional chronological list of ``{"timestamp", "score"}`` points.
 
     Returns:
         Tuple of ``(html_path, pdf_path)``. ``pdf_path`` is ``None`` if PDF
@@ -340,12 +385,20 @@ def generate_report(
     template = env.get_template(_TEMPLATE_NAME)
 
     metrics = _compute_report_metrics(report)
+    history_points = score_history or []
+    trend_svg_points = _build_sparkline_points(history_points)
+
     rendered_html = template.render(
         report=report,
+        version=__version__,
         summary=metrics["summary"],
         findings=metrics["sorted_findings"],
         finding_views=metrics["finding_views"],
         fix_counts=metrics["fix_counts"],
+        category_counts=metrics["category_counts"],
+        compliance_summary=metrics["compliance_summary"],
+        score_history=history_points,
+        trend_svg_points=trend_svg_points,
         has_applied_fixes=metrics["has_applied_fixes"],
         before_score=metrics["before_score"],
         security_score=metrics["security_score"],

@@ -14,12 +14,15 @@ from typing import Any
 
 import typer
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
+from config_schema import validate_config_dict
 from models import AuditReport, Finding, Severity, __version__, apply_suppressions
+from notifier import send_notifications
 from remediator import get_fixable_findings, run_remediation
 from reporter import (
     ReportDiff,
@@ -32,7 +35,18 @@ from reporter import (
     generate_sarif_report,
     load_json_report,
 )
-from scanner import run_docker_audit, run_network_scan, run_proxmox_audit, run_tls_audit
+from scanner import (
+    ScannerRegistry,
+    build_default_registry,
+    run_docker_audit,
+    run_host_audit,
+    run_http_audit,
+    run_network_scan,
+    run_proxmox_audit,
+    run_tls_audit,
+)
+from scanner.standards import enrich_findings
+from storage import HistoryStore
 
 app = typer.Typer(
     name="aegisinfra",
@@ -116,7 +130,33 @@ def _load_config(config_path: Path) -> dict[str, Any]:
         console.print(f"[red]Error: Configuration '{config_path}' must be a YAML mapping.[/red]")
         raise typer.Exit(code=1)
 
-    return data
+    try:
+        validated = validate_config_dict(data)
+    except ValidationError as exc:
+        console.print(f"[red]Error: Invalid configuration in '{config_path}':[/red]")
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ()))
+            console.print(f"  • [bold]{loc}[/bold]: {err.get('msg')}")
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
+        console.print(f"[red]Error: Configuration error in '{config_path}': {exc}[/red]")
+        raise typer.Exit(code=1) from None
+
+    return validated.model_dump()
+
+
+def _build_cli_registry() -> ScannerRegistry:
+    """Build the scanner registry bound to main module scanner callables."""
+    return build_default_registry(
+        runners={
+            "network": run_network_scan,
+            "tls": run_tls_audit,
+            "http": run_http_audit,
+            "docker": run_docker_audit,
+            "proxmox": run_proxmox_audit,
+            "host": run_host_audit,
+        }
+    )
 
 
 def _render_terminal_summary(report: AuditReport) -> None:
@@ -183,6 +223,69 @@ def init_config() -> None:
     )
 
 
+@app.command("validate-config")
+def validate_config_command(
+    config: Path = typer.Option(
+        Path("config.yaml"),
+        "--config",
+        "-c",
+        help="Path to the YAML configuration file to validate.",
+    ),
+) -> None:
+    """Validate config.yaml schema, types, and environment variable interpolation."""
+    cfg = _load_config(config)
+    registry = _build_cli_registry()
+    if cfg.get("plugins_dir"):
+        registry.load_local_plugins(str(cfg["plugins_dir"]))
+    enabled = [spec.key for spec in registry.list_specs() if (cfg.get(spec.key) or {}).get("enabled")]
+    console.print(
+        f"[bold green]Configuration '{config}' is valid.[/bold green] "
+        f"Enabled scanner(s): {', '.join(enabled) if enabled else 'none'}."
+    )
+
+
+@app.command("history")
+def history_command(
+    db: Path = typer.Option(
+        Path("./reports/aegis_history.db"),
+        "--db",
+        help="Path to the AegisInfra SQLite history database.",
+    ),
+    limit: int = typer.Option(10, "--limit", "-n", help="Maximum number of runs to show."),
+    host: str | None = typer.Option(None, "--host", help="Filter runs by hostname."),
+) -> None:
+    """Display historical audit runs and security score trends from SQLite."""
+    if not db.exists():
+        console.print(f"[yellow]No history database found at '{db}'. Run 'scan --save-history' first.[/yellow]")
+        raise typer.Exit(code=0)
+
+    store = HistoryStore(db)
+    runs = store.list_runs(limit=limit, hostname=host)
+    if not runs:
+        console.print("[yellow]No audit runs recorded in history yet.[/yellow]")
+        raise typer.Exit(code=0)
+
+    table = Table(title=f"Audit History ({len(runs)} runs)", show_lines=True, header_style="bold cyan")
+    table.add_column("ID", width=5, justify="right")
+    table.add_column("Timestamp", width=22)
+    table.add_column("Hostname", max_width=24)
+    table.add_column("Score", width=8, justify="center")
+    table.add_column("Crit/High", width=10, justify="center")
+    table.add_column("Total", width=7, justify="right")
+
+    for run in runs:
+        crit_high = f"{run['critical']}/{run['high']}"
+        table.add_row(
+            str(run["id"]),
+            str(run["timestamp"]),
+            str(run["hostname"]),
+            f"{run['score']}/100",
+            crit_high,
+            str(run["total_findings"]),
+        )
+    console.print(table)
+
+
 def _parse_severity_threshold(value: str | None) -> Severity | None:
     """Validate and parse a --fail-on severity threshold string."""
     if value is None or not value.strip():
@@ -202,6 +305,7 @@ def _write_reports(
     export_pdf: bool,
     export_json: bool,
     export_sarif: bool = False,
+    score_history: list[dict[str, Any]] | None = None,
     updated: bool = False,
 ) -> Path:
     """Write HTML and optional PDF/JSON/SARIF reports and log their paths."""
@@ -210,6 +314,7 @@ def _write_reports(
         output_dir=output_dir,
         generate_pdf=export_pdf,
         console=console,
+        score_history=score_history,
     )
     prefix = "Updated " if updated else ""
     console.print()
@@ -316,6 +421,7 @@ def _prompt_interactive_remediation(
     export_pdf: bool,
     export_json: bool,
     export_sarif: bool,
+    score_history: list[dict[str, Any]] | None,
     html_path: Path,
 ) -> Path:
     """Display an interactive fix menu after report generation and regenerate report if fixes run."""
@@ -396,6 +502,7 @@ def _prompt_interactive_remediation(
         export_pdf=export_pdf,
         export_json=export_json,
         export_sarif=export_sarif,
+        score_history=score_history,
         updated=True,
     )
 
@@ -429,6 +536,16 @@ def scan(
         "-o",
         help="Override output directory for generated reports.",
     ),
+    only: str | None = typer.Option(
+        None,
+        "--only",
+        help="Comma-separated scanner keys to run (e.g., network,tls,docker).",
+    ),
+    skip: str | None = typer.Option(
+        None,
+        "--skip",
+        help="Comma-separated scanner keys to skip (e.g., proxmox,host).",
+    ),
     fix: bool = typer.Option(
         False,
         "--fix",
@@ -450,49 +567,84 @@ def scan(
         help="Exit with code 2 if any unfixed finding meets or exceeds this severity "
         "(CRITICAL, HIGH, MEDIUM, LOW, INFO).",
     ),
-    baseline: Path | None = typer.Option(
+    baseline: str | None = typer.Option(
         None,
         "--baseline",
-        help="Compare scan results against a baseline JSON report to display drift.",
+        help="Compare results against a baseline JSON report path or 'latest' from history.",
+    ),
+    save_history: bool = typer.Option(
+        False,
+        "--save-history",
+        help="Save scan snapshot to the local SQLite history database.",
+    ),
+    notify: bool = typer.Option(
+        False,
+        "--notify",
+        help="Dispatch configured webhook notifications when findings meet min_severity.",
+    ),
+    dry_run_notify: bool = typer.Option(
+        False,
+        "--dry-run-notify",
+        help="Preview webhook notification payloads without sending HTTP requests.",
     ),
 ) -> Path:
-    """Run enabled security audit modules and generate HTML/PDF/JSON reports."""
+    """Run enabled security audit modules and generate HTML/PDF/JSON/SARIF reports."""
     threshold = _parse_severity_threshold(fail_on)
-    baseline_data: dict[str, Any] | None = None
-    if baseline is not None:
-        if not baseline.exists():
-            console.print(f"[red]Error: Baseline report '{baseline}' not found.[/red]")
-            raise typer.Exit(code=1)
-        try:
-            baseline_data = load_json_report(baseline)
-        except Exception as exc:
-            console.print(f"[red]Error: Invalid baseline report '{baseline}' ({exc}).[/red]")
-            raise typer.Exit(code=1) from None
-
     cfg = _load_config(config)
     general_cfg = cfg.get("general") or {}
     output_dir = output or Path(str(general_cfg.get("output_dir") or "./reports"))
     export_pdf = pdf or bool(general_cfg.get("generate_pdf", False))
     export_json = json_report or bool(general_cfg.get("generate_json", False))
     export_sarif = sarif_report or bool(general_cfg.get("generate_sarif", False))
+    should_save_history = save_history or bool(general_cfg.get("save_history", False))
+    history_db = Path(str(general_cfg.get("history_db") or (output_dir / "aegis_history.db")))
 
     hostname = socket.gethostname()
     timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    baseline_data: dict[str, Any] | None = None
+    if baseline is not None and str(baseline).strip():
+        baseline_str = str(baseline).strip()
+        if baseline_str.lower() == "latest":
+            if history_db.exists():
+                baseline_data = HistoryStore(history_db).get_latest_payload(hostname=hostname)
+            if baseline_data is None:
+                console.print(
+                    f"[yellow]Notice: No prior history found for '{hostname}'; baseline diff skipped.[/yellow]"
+                )
+        else:
+            baseline_path = Path(baseline_str)
+            if not baseline_path.exists():
+                console.print(f"[red]Error: Baseline report '{baseline_path}' not found.[/red]")
+                raise typer.Exit(code=1)
+            try:
+                baseline_data = load_json_report(baseline_path)
+            except Exception as exc:
+                console.print(f"[red]Error: Invalid baseline report '{baseline_path}' ({exc}).[/red]")
+                raise typer.Exit(code=1) from None
+
+    registry = _build_cli_registry()
+    if cfg.get("plugins_dir"):
+        loaded_plugins = registry.load_local_plugins(str(cfg["plugins_dir"]))
+        if loaded_plugins:
+            console.print(f"[dim]Loaded plugin(s): {', '.join(loaded_plugins)}[/dim]")
+
+    only_list = [tok.strip() for tok in only.split(",") if tok.strip()] if only else None
+    skip_list = [tok.strip() for tok in skip.split(",") if tok.strip()] if skip else None
+    try:
+        selected_specs = registry.resolve(only=only_list, skip=skip_list)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from None
+
     report = AuditReport(timestamp=timestamp, hostname=hostname)
 
     console.print(
         Panel.fit(
-            f"[bold cyan]AEGISINFRA[/bold cyan] [dim]| Infrastructure Security Auditor[/dim]\n"
+            f"[bold cyan]AEGISINFRA[/bold cyan] [dim]v{__version__} | Infrastructure Security Auditor[/dim]\n"
             f"Target Host: [bold white]{hostname}[/bold white]  •  Config: [bold white]{config}[/bold white]",
             border_style="bright_cyan",
         )
-    )
-
-    modules = (
-        ("Network & Port Scan", run_network_scan, cfg.get("network") or {}),
-        ("TLS/SSL Audit", run_tls_audit, cfg.get("tls") or {}),
-        ("Docker Security Audit", run_docker_audit, cfg.get("docker") or {}),
-        ("Proxmox VE Audit", run_proxmox_audit, cfg.get("proxmox") or {}),
     )
 
     with Progress(
@@ -501,16 +653,19 @@ def scan(
         console=console,
         transient=True,
     ) as progress:
-        for label, runner, module_cfg in modules:
-            task_id = progress.add_task(f"Running {label}...", total=None)
+        for spec in selected_specs:
+            module_cfg = cfg.get(spec.key) or {}
+            task_id = progress.add_task(f"Running {spec.label}...", total=None)
             try:
-                module_findings: list[Finding] = runner(module_cfg, console=console)
+                module_findings: list[Finding] = spec.runner(module_cfg, console)
                 for item in module_findings:
                     report.add_finding(item)
             except Exception as exc:
-                console.print(f"[yellow]Warning: {label} encountered an unexpected error: {exc}[/yellow]")
+                console.print(f"[yellow]Warning: {spec.label} encountered an unexpected error: {exc}[/yellow]")
             finally:
                 progress.remove_task(task_id)
+
+    enrich_findings(report.findings)
 
     raw_suppressions = cfg.get("suppressions") or []
     if isinstance(raw_suppressions, list) and raw_suppressions:
@@ -522,12 +677,20 @@ def scan(
 
     _render_terminal_summary(report)
 
+    score_history: list[dict[str, Any]] = []
+    if history_db.exists():
+        score_history = HistoryStore(history_db).get_score_trend(hostname=hostname, limit=9)
+    if should_save_history:
+        current_payload = build_json_payload(report)
+        score_history = [*score_history, {"timestamp": timestamp, "score": current_payload["score"]["current"]}]
+
     html_path = _write_reports(
         report=report,
         output_dir=output_dir,
         export_pdf=export_pdf,
         export_json=export_json,
         export_sarif=export_sarif,
+        score_history=score_history,
         updated=False,
     )
 
@@ -553,6 +716,7 @@ def scan(
             export_pdf=export_pdf,
             export_json=export_json,
             export_sarif=export_sarif,
+            score_history=score_history,
             updated=True,
         )
     elif is_interactive:
@@ -564,12 +728,28 @@ def scan(
             export_pdf=export_pdf,
             export_json=export_json,
             export_sarif=export_sarif,
+            score_history=score_history,
             html_path=html_path,
         )
 
+    final_payload = build_json_payload(report)
+    if should_save_history:
+        row_id = HistoryStore(history_db).save_run(final_payload)
+        console.print(f"[dim]Saved audit snapshot #{row_id} to '{history_db}'.[/dim]")
+
     if baseline_data is not None:
-        drift = diff_reports(baseline_data, build_json_payload(report))
+        drift = diff_reports(baseline_data, final_payload)
         _render_diff_summary(drift)
+
+    notify_cfg = cfg.get("notifications") or {}
+    if notify or dry_run_notify or notify_cfg.get("enabled", False):
+        send_notifications(
+            report=report,
+            json_payload=final_payload,
+            notify_cfg=notify_cfg,
+            dry_run=dry_run_notify,
+            console=console,
+        )
 
     if threshold is not None:
         breaching = count_unfixed_at_or_above(report, threshold)

@@ -8,7 +8,7 @@ from datetime import date
 from enum import Enum
 from typing import Any
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 
 class Severity(str, Enum):
@@ -44,6 +44,8 @@ class Finding:
     fix_description: str | None = None
     suppressed: bool = False
     suppression_reason: str | None = None
+    rule_id: str | None = None
+    standards: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize finding into a JSON-friendly dictionary."""
@@ -58,6 +60,8 @@ class Finding:
             "fix_description": self.fix_description,
             "suppressed": self.suppressed,
             "suppression_reason": self.suppression_reason,
+            "rule_id": self.rule_id,
+            "standards": list(self.standards),
         }
 
 
@@ -128,6 +132,7 @@ class SuppressionRule:
     target: str | None = None
     title: str | None = None
     fix_id: str | None = None
+    rule_id: str | None = None
     expires: str | None = None
 
     def is_expired(self, today: date | None = None) -> bool:
@@ -139,11 +144,13 @@ class SuppressionRule:
 
     def matches(self, finding: Finding) -> bool:
         """Return True if all specified criteria match the given finding."""
-        if not any([self.category, self.target, self.title, self.fix_id]):
+        if not any([self.category, self.target, self.title, self.fix_id, self.rule_id]):
             return False
         if self.category and finding.category.lower() != self.category.strip().lower():
             return False
         if self.fix_id and (finding.fix_id or "").lower() != self.fix_id.strip().lower():
+            return False
+        if self.rule_id and (finding.rule_id or "").lower() != self.rule_id.strip().lower():
             return False
         if self.target and not fnmatch.fnmatch(finding.target.lower(), self.target.strip().lower()):
             return False
@@ -178,9 +185,10 @@ def apply_suppressions(
             target=str(entry["target"]).strip() if entry.get("target") else None,
             title=str(entry["title"]).strip() if entry.get("title") else None,
             fix_id=str(entry["fix_id"]).strip() if entry.get("fix_id") else None,
+            rule_id=str(entry["rule_id"]).strip() if entry.get("rule_id") else None,
             expires=str(entry["expires"]).strip() if entry.get("expires") else None,
         )
-        if not any([rule.category, rule.target, rule.title, rule.fix_id]):
+        if not any([rule.category, rule.target, rule.title, rule.fix_id, rule.rule_id]):
             warnings.append(f"Suppression rule #{idx} has no matching fields; skipped.")
             continue
         try:

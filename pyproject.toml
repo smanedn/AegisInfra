@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aegisinfra"
-version = "1.1.0"
+version = "2.0.0"
 description = "Security auditing CLI for self-hosted infrastructure, Docker, and Proxmox VE."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -13,6 +13,7 @@ dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
     "pyyaml>=6.0.1",
+    "pydantic>=2.5.3",
     "docker>=7.0.0",
     "proxmoxer>=2.0.1",
     "requests>=2.31.0",
@@ -33,8 +34,8 @@ dev = [
 aegisinfra = "main:app"
 
 [tool.setuptools]
-py-modules = ["main", "models", "start", "healthcheck"]
-packages = ["scanner", "remediator", "reporter"]
+py-modules = ["main", "models", "start", "healthcheck", "config_schema"]
+packages = ["scanner", "remediator", "reporter", "storage", "notifier"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

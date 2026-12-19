@@ -41,6 +41,110 @@
       --info-badge: #64748b;
     }
 
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --crit-bg: #450a0a;
+      --crit-border: #7f1d1d;
+      --crit-text: #fca5a5;
+      --high-bg: #431407;
+      --high-border: #9a3412;
+      --high-text: #fdba74;
+      --med-bg: #422006;
+      --med-border: #854d0e;
+      --med-text: #fde047;
+      --low-bg: #172554;
+      --low-border: #1e40af;
+      --low-text: #93c5fd;
+      --info-bg: #1e293b;
+      --info-border: #334155;
+      --info-text: #cbd5e1;
+    }
+
+    .theme-toggle {
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.4);
+      color: #f8fafc;
+      border-radius: 8px;
+      padding: 0.4rem 0.75rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .insights-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .insight-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+    }
+
+    .insight-card h3 {
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      margin-bottom: 0.7rem;
+    }
+
+    .bar-row {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      margin-bottom: 0.45rem;
+      font-size: 0.82rem;
+    }
+
+    .bar-label {
+      width: 72px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .bar-track {
+      flex: 1;
+      height: 10px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #2563eb, #38bdf8);
+      border-radius: 999px;
+    }
+
+    .rule-pill,
+    .std-pill {
+      display: inline-block;
+      padding: 0.16rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+
+    .std-pill {
+      color: #0284c7;
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+
     * {
       box-sizing: border-box;
       margin: 0;
@@ -550,7 +654,8 @@
         padding: 0;
       }
       .filter-bar,
-      .copy-btn {
+      .copy-btn,
+      .theme-toggle {
         display: none;
       }
       .summary-card:hover {
@@ -582,17 +687,20 @@
             <p>Executive Infrastructure &amp; Container Posture Dashboard</p>
           </div>
         </div>
-        <div class="score-card">
-          <div class="score-value">
-            {% if has_applied_fixes %}
-            <span style="font-size: 1.15rem; color: #94a3b8; text-decoration: line-through;">{{ before_score }}</span>
-            <span style="font-size: 1.15rem; color: #94a3b8;">&rarr;</span>
-            {% endif %}
-            {{ security_score }}<span style="font-size: 1rem; color: #94a3b8;">/100</span>
-          </div>
-          <div class="score-meta">
-            <span class="score-title">Security Score</span>
-            <span class="score-label">{{ score_label }}</span>
+        <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+          <button type="button" class="theme-toggle" id="theme-toggle" onclick="toggleTheme()">Dark Mode</button>
+          <div class="score-card">
+            <div class="score-value">
+              {% if has_applied_fixes %}
+              <span style="font-size: 1.15rem; color: #94a3b8; text-decoration: line-through;">{{ before_score }}</span>
+              <span style="font-size: 1.15rem; color: #94a3b8;">&rarr;</span>
+              {% endif %}
+              {{ security_score }}<span style="font-size: 1rem; color: #94a3b8;">/100</span>
+            </div>
+            <div class="score-meta">
+              <span class="score-title">Security Score</span>
+              <span class="score-label">{{ score_label }}</span>
+            </div>
           </div>
         </div>
       </div>
@@ -639,6 +747,46 @@
       </div>
     </section>
 
+    {% if category_counts or trend_svg_points or compliance_summary %}
+    <section class="insights-grid" aria-label="Posture Insights">
+      {% if category_counts %}
+      <div class="insight-card">
+        <h3>Active Findings by Module</h3>
+        {% set total_active = category_counts.values()|sum %}
+        {% for cat, cnt in category_counts.items() %}
+        <div class="bar-row">
+          <span class="bar-label">{{ cat }}</span>
+          <div class="bar-track">
+            <div class="bar-fill" style="width: {{ (cnt * 100 // total_active) if total_active else 0 }}%;"></div>
+          </div>
+          <span>{{ cnt }}</span>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if trend_svg_points %}
+      <div class="insight-card">
+        <h3>Security Score Trend (Last {{ score_history|length }} Runs)</h3>
+        <svg viewBox="0 0 240 56" width="100%" height="64" role="img" aria-label="Security Score Trend Sparkline">
+          <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="{{ trend_svg_points }}" />
+        </svg>
+      </div>
+      {% endif %}
+
+      {% if compliance_summary %}
+      <div class="insight-card">
+        <h3>Compliance Controls Flagged</h3>
+        <div style="display: flex; flex-wrap: wrap; gap: 0.4rem;">
+          {% for std, cnt in compliance_summary.items() %}
+          <span class="std-pill">{{ std }}: {{ cnt }}</span>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </section>
+    {% endif %}
+
     {% if findings %}
     <section class="remediation-banner" aria-label="Remediation &amp; Applied Fixes">
       <div>
@@ -675,8 +823,10 @@
           <option value="ALL">All Categories</option>
           <option value="Network">Network</option>
           <option value="TLS">TLS</option>
+          <option value="HTTP">HTTP</option>
           <option value="Docker">Docker</option>
           <option value="Proxmox">Proxmox</option>
+          <option value="Host">Host</option>
         </select>
         <input
           type="text"
@@ -696,17 +846,27 @@
         class="finding-card"
         data-severity="{{ finding.severity.value }}"
         data-category="{{ finding.category }}"
-        data-search="{{ (finding.title ~ ' ' ~ finding.target ~ ' ' ~ finding.description ~ ' ' ~ finding.category ~ ' ' ~ item.fix_status)|lower }}"
+        data-search="{{ (finding.title ~ ' ' ~ finding.target ~ ' ' ~ finding.description ~ ' ' ~ finding.category ~ ' ' ~ (finding.rule_id or '') ~ ' ' ~ (finding.standards|join(' ')) ~ ' ' ~ item.fix_status)|lower }}"
       >
         <div class="finding-header">
           <div class="finding-title-wrap">
             <span class="badge badge-{{ finding.severity.value }}">{{ finding.severity.value }}</span>
             <span class="category-pill">{{ finding.category }}</span>
+            {% if finding.rule_id %}
+            <span class="rule-pill">{{ finding.rule_id }}</span>
+            {% endif %}
             <span class="fix-badge fix-{{ fix_class }}">{{ item.fix_status }}</span>
             <h2 class="finding-title">{{ finding.title }}</h2>
           </div>
           <code class="finding-target">{{ finding.target }}</code>
         </div>
+        {% if finding.standards %}
+        <div style="display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.55rem;">
+          {% for std in finding.standards %}
+          <span class="std-pill">{{ std }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
         <p class="finding-desc">{{ finding.description }}</p>
         <div class="remediation-box">
           <div class="remediation-content">
@@ -804,6 +964,32 @@
         setTimeout(() => { btn.textContent = original; }, 1500);
       });
     }
+
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      const btn = document.getElementById("theme-toggle");
+      if (btn) {
+        btn.textContent = theme === "dark" ? "Light Mode" : "Dark Mode";
+      }
+    }
+
+    function toggleTheme() {
+      const current = document.documentElement.getAttribute("data-theme") || "light";
+      const next = current === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try {
+        localStorage.setItem("aegis_theme", next);
+      } catch (_err) {}
+    }
+
+    (function initTheme() {
+      try {
+        const saved = localStorage.getItem("aegis_theme");
+        if (saved === "dark" || saved === "light") {
+          applyTheme(saved);
+        }
+      } catch (_err) {}
+    })();
   </script>
 </body>
 </html>

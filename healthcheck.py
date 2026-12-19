@@ -34,7 +34,7 @@ def _check_python_version() -> CheckResult:
 
 def _check_required_packages() -> list[CheckResult]:
     results: list[CheckResult] = []
-    required = ("typer", "rich", "yaml", "docker", "proxmoxer", "requests", "jinja2")
+    required = ("typer", "rich", "yaml", "pydantic", "docker", "proxmoxer", "requests", "jinja2")
     for pkg in required:
         try:
             importlib.import_module(pkg)
@@ -77,11 +77,14 @@ def _check_config_template() -> CheckResult:
         return CheckResult("Config: config.example.yaml", "FAIL", "Top-level YAML is not a mapping")
 
     expected_sections = {
-        "general": ("output_dir", "generate_pdf", "generate_json", "generate_sarif"),
+        "general": ("output_dir", "generate_pdf", "generate_json", "generate_sarif", "save_history", "history_db"),
         "network": ("enabled", "targets", "ports", "timeout", "max_workers"),
         "tls": ("enabled", "targets", "ports", "timeout", "max_workers", "warn_days", "critical_days"),
+        "http": ("enabled", "urls", "timeout", "verify_ssl", "check_sensitive_paths"),
         "docker": ("enabled", "socket_url", "include_stopped", "max_image_age_days"),
         "proxmox": ("enabled", "host", "port", "user", "token_name", "token_value", "verify_ssl"),
+        "host": ("enabled", "sshd_config_path", "check_permissions", "check_firewall"),
+        "notifications": ("enabled", "min_severity", "timeout", "webhooks"),
     }
 
     missing: list[str] = []
@@ -93,23 +96,37 @@ def _check_config_template() -> CheckResult:
             if key not in data[section]:
                 missing.append(f"{section}.{key}")
 
-    if missing:
-        return CheckResult(
-            "Config: config.example.yaml",
-            "FAIL",
-            f"Missing expected keys: {', '.join(missing)}",
-        )
-    return CheckResult("Config: config.example.yaml", "PASS", "Valid YAML with all expected sections & keys")
+    try:
+        from config_schema import load_validated_config
+
+        _ = load_validated_config(cfg_path)
+    except Exception as exc:
+        return CheckResult("Config: config.example.yaml", "FAIL", f"Config schema error: {exc}")
+
+    return CheckResult(
+        "Config: config.example.yaml",
+        "PASS",
+        "Valid YAML & Pydantic schema with all expected sections",
+    )
 
 
 def _check_module_imports() -> list[CheckResult]:
     modules = (
         "models",
+        "config_schema",
         "scanner",
         "scanner.network",
         "scanner.tls_audit",
+        "scanner.http_audit",
         "scanner.docker_audit",
         "scanner.proxmox_audit",
+        "scanner.host_audit",
+        "scanner.registry",
+        "scanner.standards",
+        "storage",
+        "storage.history",
+        "notifier",
+        "notifier.webhook",
         "remediator",
         "remediator.fixer",
         "reporter",
@@ -189,12 +206,16 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
         from rich.console import Console
 
         from models import AuditReport
+        from notifier.webhook import send_notifications
         from remediator.fixer import run_remediation
         from reporter.generator import generate_json_report, generate_report, generate_sarif_report
         from scanner.docker_audit import run_docker_audit
+        from scanner.host_audit import _audit_sshd_directives
+        from scanner.http_audit import run_http_audit
         from scanner.network import run_network_scan
         from scanner.proxmox_audit import run_proxmox_audit
         from scanner.tls_audit import run_tls_audit
+        from storage.history import HistoryStore
     except Exception as exc:
         return CheckResult("E2E Mocked Dry Run", "FAIL", f"Missing required modules: {exc}")
 
@@ -225,10 +246,16 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             "verify_error": "certificate has expired",
         }
 
+    fake_http_resp = MagicMock()
+    fake_http_resp.status_code = 200
+    fake_http_resp.headers = {"Server": "nginx/1.24.0"}
+    fake_http_resp.text = "ok"
+
     try:
         with (
             patch("scanner.network.socket.create_connection", side_effect=fake_create_connection),
             patch("scanner.tls_audit._probe_tls", side_effect=fake_probe_tls),
+            patch("scanner.http_audit.requests.get", return_value=fake_http_resp),
             patch("docker.DockerClient", return_value=mock_docker_client),
             patch("proxmoxer.ProxmoxAPI", return_value=mock_proxmox_client),
         ):
@@ -238,6 +265,10 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             )
             tls_findings = run_tls_audit(
                 {"enabled": True, "targets": ["127.0.0.1"], "ports": [443], "timeout": 0.5, "max_workers": 2},
+                console=silent_console,
+            )
+            http_findings = run_http_audit(
+                {"enabled": True, "urls": ["https://127.0.0.1"], "timeout": 1.0, "verify_ssl": False},
                 console=silent_console,
             )
             docker_findings = run_docker_audit(
@@ -261,17 +292,26 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
                 },
                 console=silent_console,
             )
+            host_findings = _audit_sshd_directives({"permitrootlogin": "yes"}, "/etc/ssh/sshd_config")
 
         report = AuditReport(timestamp="2026-01-01 00:00:00 UTC", hostname="healthcheck-host")
-        for finding in [*net_findings, *tls_findings, *docker_findings, *proxmox_findings]:
+        all_findings = [
+            *net_findings,
+            *tls_findings,
+            *http_findings,
+            *docker_findings,
+            *proxmox_findings,
+            *host_findings,
+        ]
+        for finding in all_findings:
             report.add_finding(finding)
 
         categories = {f.category for f in report.findings}
-        if not {"Network", "TLS", "Docker", "Proxmox"}.issubset(categories):
+        if not {"Network", "TLS", "HTTP", "Docker", "Proxmox", "Host"}.issubset(categories):
             return CheckResult(
                 "E2E Mocked Dry Run",
                 "FAIL",
-                f"Expected Network, TLS, Docker, Proxmox findings; got {sorted(categories)}",
+                f"Expected all 6 audit categories; got {sorted(categories)}",
             )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -305,6 +345,8 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             if not json_path.exists() or json_path.stat().st_size == 0:
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report was not generated or is empty")
             json_data = json.loads(json_path.read_text(encoding="utf-8"))
+            if json_data.get("schema_version") != "2.0":
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON schema_version != 2.0")
             if json_data.get("metadata", {}).get("total_findings") != len(report.findings):
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "JSON report finding count mismatch")
 
@@ -315,6 +357,24 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
             sarif_results = sarif_data.get("runs", [{}])[0].get("results", [])
             if sarif_data.get("version") != "2.1.0" or len(sarif_results) != len(report.findings):
                 return CheckResult("E2E Mocked Dry Run", "FAIL", "SARIF 2.1.0 validation failed")
+
+            store = HistoryStore(Path(tmp_dir) / "history.db")
+            store.save_run(json_data)
+            if len(store.list_runs()) != 1:
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "SQLite history store save/list failed")
+
+            notify_results = send_notifications(
+                report=report,
+                json_payload=json_data,
+                notify_cfg={
+                    "min_severity": "HIGH",
+                    "webhooks": [{"provider": "generic", "url": "https://example.invalid/hook"}],
+                },
+                dry_run=True,
+                console=silent_console,
+            )
+            if not notify_results or notify_results[0]["status"] != "DRY_RUN":
+                return CheckResult("E2E Mocked Dry Run", "FAIL", "Notifier dry-run verification failed")
 
             dry_logs = run_remediation(
                 report=report,
@@ -336,7 +396,7 @@ def _run_mocked_e2e(weasyprint_ok: bool) -> CheckResult:
         return CheckResult(
             "E2E Mocked Dry Run",
             "PASS",
-            f"{len(report.findings)} findings rendered; HTML + JSON + SARIF{pdf_note}; dry-run & XSS escaping verified",
+            f"{len(report.findings)} findings rendered; HTML + JSON v2.0 + SARIF + SQLite + Notify{pdf_note}",
         )
     except Exception as exc:
         return CheckResult("E2E Mocked Dry Run", "FAIL", f"Unexpected error: {exc}")

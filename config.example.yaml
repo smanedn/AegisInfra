@@ -2,7 +2,7 @@
 # Copy this file to config.yaml (or run: python main.py init-config) and adjust for your environment.
 
 general:
-  # Directory where HTML, JSON, and PDF audit reports will be saved
+  # Directory where HTML, JSON, SARIF, and PDF audit reports will be saved
   output_dir: "./reports"
   # Set to true to automatically export a PDF alongside the HTML report (requires WeasyPrint system libs)
   generate_pdf: false
@@ -10,6 +10,10 @@ general:
   generate_json: false
   # Set to true to also export a SARIF 2.1.0 report for GitHub Code Scanning
   generate_sarif: false
+  # Set to true to persist historical audit snapshots to SQLite for trend tracking
+  save_history: false
+  # Path to SQLite history database
+  history_db: "./reports/aegis_history.db"
 
 network:
   enabled: true
@@ -63,6 +67,20 @@ tls:
   warn_days: 30
   critical_days: 14
 
+http:
+  enabled: false
+  # List of HTTP/HTTPS URLs to audit for security headers, cookies, and exposure
+  urls: []
+  #  - "https://example.internal"
+  timeout: 5.0
+  verify_ssl: true
+  # Set to true to probe sensitive paths (/.env, /.git/HEAD, /metrics)
+  check_sensitive_paths: false
+  sensitive_paths:
+    - "/.env"
+    - "/.git/HEAD"
+    - "/metrics"
+
 docker:
   enabled: true
   # Unix socket (Linux/macOS): "unix:///var/run/docker.sock"
@@ -83,10 +101,27 @@ proxmox:
   user: "audit@pve"
   # API Token ID (without the user@realm! prefix)
   token_name: "aegis-token"
-  # API Token secret UUID
+  # API Token secret UUID (supports ${PROXMOX_TOKEN_VALUE} env-var interpolation)
   token_value: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
   # Set to true if using a valid trusted TLS certificate
   verify_ssl: false
+
+host:
+  enabled: false
+  sshd_config_path: "/etc/ssh/sshd_config"
+  check_permissions: true
+  check_firewall: true
+  sensitive_files:
+    - "/etc/shadow"
+
+notifications:
+  enabled: false
+  # Minimum unfixed severity required to trigger webhook alerts
+  min_severity: "HIGH"
+  timeout: 5.0
+  webhooks: []
+  #  - provider: "discord"  # discord | slack | ntfy | generic
+  #    url: "${AEGIS_WEBHOOK_URL}"
 
 # Optional suppression rules for accepted risks or known false positives.
 # Example:

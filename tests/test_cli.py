@@ -24,8 +24,10 @@ def _write_minimal_config(tmp_path: Path, suppressions: list[dict[str, str]] | N
         },
         "network": {"enabled": False},
         "tls": {"enabled": False},
+        "http": {"enabled": False},
         "docker": {"enabled": False},
         "proxmox": {"enabled": False},
+        "host": {"enabled": False},
         "suppressions": suppressions or [],
     }
     cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -190,3 +192,53 @@ def test_cli_scan_sarif_baseline_and_suppressions_gate(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "Drift Detection Summary" in result.output
     assert len(list(out_dir.glob("aegis_report_*.sarif"))) == 1
+
+
+def test_cli_only_skip_and_rule_id_suppression(tmp_path: Path) -> None:
+    cfg_path = _write_minimal_config(
+        tmp_path,
+        suppressions=[{"rule_id": "NET-005", "reason": "Suppressed via stable rule_id"}],
+    )
+    out_dir = tmp_path / "out"
+    ftp_finding = Finding(
+        category="Network",
+        target="127.0.0.1:21",
+        title="Unencrypted FTP Service Exposed",
+        description="Plaintext FTP",
+        severity=Severity.HIGH,
+        remediation="Use SFTP",
+    )
+
+    with (
+        patch("main.run_network_scan", return_value=[ftp_finding]) as mock_net,
+        patch("main.run_tls_audit", return_value=[]) as mock_tls,
+        patch("main.run_http_audit", return_value=[]) as mock_http,
+        patch("main.run_docker_audit", return_value=[]) as mock_docker,
+        patch("main.run_proxmox_audit", return_value=[]) as mock_proxmox,
+        patch("main.run_host_audit", return_value=[]) as mock_host,
+    ):
+        res = runner.invoke(
+            app,
+            [
+                "scan",
+                "-c",
+                str(cfg_path),
+                "-o",
+                str(out_dir),
+                "--only",
+                "network,tls",
+                "--skip",
+                "tls",
+                "--fail-on",
+                "HIGH",
+                "--non-interactive",
+            ],
+        )
+
+    assert res.exit_code == 0, res.output
+    mock_net.assert_called_once()
+    mock_tls.assert_not_called()
+    mock_http.assert_not_called()
+    mock_docker.assert_not_called()
+    mock_proxmox.assert_not_called()
+    mock_host.assert_not_called()

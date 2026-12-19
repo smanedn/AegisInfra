@@ -29,9 +29,18 @@
   - Flags privileged LXC containers (`unprivileged=0` or unset) and risky LXC features (`nesting=1`, `keyctl=1`, etc.) on privileged containers (`HIGH`).
   - Checks if the firewall is disabled at the Datacenter, Node, or individual VM/LXC network interface level (`MEDIUM`).
   - Detects API tokens configured without privilege separation (`privsep=0`) (`MEDIUM`).
-- **Standalone HTML, JSON, SARIF 2.1.0 & Optional PDF Reporting (`reporter/`)**
-  - Single-file HTML report with embedded CSS/JS (zero external CDN dependencies), suppression policy support, and drift detection (`diff` / `--baseline`).
-  - Machine-readable JSON (`--json`) and GitHub Code Scanning SARIF 2.1.0 (`--sarif`) outputs, plus optional PDF export via WeasyPrint.
+- **HTTP Security Auditor (`scanner/http_audit.py`)**
+  - Checks HTTP → HTTPS redirects (`MEDIUM`), `Strict-Transport-Security` (`MEDIUM`), `X-Content-Type-Options`, `X-Frame-Options`, `Content-Security-Policy` (`LOW`), server version disclosure (`INFO`), cookie flags (`Secure`, `HttpOnly`, `SameSite`), and optional sensitive path exposure (`/.env`, `/.git/HEAD`, `/metrics`).
+- **Host & SSH Hardening Auditor (`scanner/host_audit.py`)**
+  - Parses `/etc/ssh/sshd_config` (with `Include` support) for `PermitEmptyPasswords`, `PermitRootLogin`, `PasswordAuthentication`, `X11Forwarding`, and `MaxAuthTries`, plus POSIX file permissions and UFW firewall state.
+- **Compliance Mapping, History & Alerts (`scanner/standards.py`, `storage/`, `notifier/`)**
+  - Stable rule IDs (`NET-*`, `TLS-*`, `HTTP-*`, `DOC-*`, `PVE-*`, `HOST-*`) mapped to **CIS** and **OWASP Top 10 2021** controls.
+  - Local SQLite persistence (`--save-history`, `history`, `--baseline latest`) and webhook alerting for Discord, Slack, ntfy, and generic JSON endpoints (`--notify`, `--dry-run-notify`).
+- **Pydantic Config Validation & Scanner Plugin Registry (`config_schema.py`, `scanner/registry.py`)**
+  - Validates `config.yaml` with strict schema checks, `${ENV_VAR}` / `${ENV_VAR:-default}` secret interpolation, `--only` / `--skip` filtering, and local plugin loading.
+- **Standalone HTML v2, JSON v2.0, SARIF 2.1.0 & Optional PDF Reporting (`reporter/`)**
+  - Single-file HTML dashboard with Dark/Light mode toggle, inline SVG category breakdown & trend sparkline, compliance badges, suppression policy support, and drift detection (`diff` / `--baseline`).
+  - Machine-readable JSON v2.0 (`--json`) and GitHub Code Scanning SARIF 2.1.0 (`--sarif`) outputs, plus optional PDF export via WeasyPrint.
 - **Fault-Tolerant Execution**
   - Unavailable or disabled modules (e.g., Docker not running, Proxmox unreachable, or host timeouts) log a clear warning and allow the remaining audit modules to complete.
 
@@ -47,26 +56,37 @@ AegisInfra/
 ├── start.py                 # Unified launcher (auto-setup, checks, tests, & scan)
 ├── main.py                  # Typer CLI entry point & Rich terminal UI
 ├── healthcheck.py           # Standalone verification & mocked E2E dry-run
-├── models.py                # Severity enum, Finding, and AuditReport dataclasses
+├── models.py                # Severity enum, Finding, SuppressionRule, and AuditReport dataclasses
+├── config_schema.py         # Pydantic v2 config schema & ${ENV_VAR} interpolation
 ├── config.example.yaml      # Example configuration template
 ├── requirements.txt         # Runtime Python dependencies
-├── requirements-dev.txt     # Development & test dependencies (pytest)
+├── requirements-dev.txt     # Development & test dependencies (pytest, ruff, mypy)
 ├── .gitignore
 ├── README.md
 ├── scanner/
 │   ├── __init__.py
+│   ├── registry.py          # Modular scanner registry & local plugin loader
+│   ├── standards.py         # Stable rule IDs & CIS/OWASP compliance mapping
 │   ├── network.py           # Concurrent TCP port scanner & banner grabber
 │   ├── tls_audit.py         # TLS/SSL certificate & protocol auditor
+│   ├── http_audit.py        # HTTP security headers, cookies & exposure auditor
 │   ├── docker_audit.py      # Docker container & image security auditor
-│   └── proxmox_audit.py     # Proxmox VE cluster, node, VM & LXC auditor
+│   ├── proxmox_audit.py     # Proxmox VE cluster, node, VM & LXC auditor
+│   └── host_audit.py        # Host SSH daemon, file permissions & firewall auditor
+├── storage/
+│   ├── __init__.py
+│   └── history.py           # Local SQLite audit history & score trend store
+├── notifier/
+│   ├── __init__.py
+│   └── webhook.py           # Discord, Slack, ntfy & generic webhook dispatcher
 ├── remediator/
 │   ├── __init__.py
 │   └── fixer.py             # Interactive & dry-run auto-remediation engine
 ├── reporter/
 │   ├── __init__.py
 │   ├── diff.py              # Drift detection between JSON reports
-│   ├── generator.py         # HTML, JSON, SARIF 2.1.0 & optional PDF exporter
-│   └── template.html        # Standalone offline-ready HTML report template
+│   ├── generator.py         # HTML v2, JSON v2.0, SARIF 2.1.0 & optional PDF exporter
+│   └── template.html        # Standalone offline-ready HTML v2 dashboard template
 └── tests/                   # pytest unit test suite
 ```
 
@@ -114,7 +134,10 @@ python start.py
 - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
 - `--json` — Export a machine-readable `.json` report alongside the `.html` report.
 - `--sarif` — Export a SARIF 2.1.0 `.sarif` report for GitHub Code Scanning.
-- `--baseline` `PATH` — Compare scan results against a previous JSON report to display drift.
+- `--baseline` `TARGET` — Compare scan results against a previous JSON report path or `latest` from SQLite history.
+- `--only` / `--skip` `KEYS` — Run or exclude specific scanner keys (e.g., `--only network,tls,http`).
+- `--save-history` — Persist audit snapshot to the local SQLite history database.
+- `--notify` / `--dry-run-notify` — Send (or preview) webhook alerts for active findings meeting `min_severity`.
 - `--no-browser` — Do not automatically open the generated HTML report in the default browser.
 - `--fix` — Interactively review and apply safe automated fixes after scanning (always prompts for confirmation).
 - `--dry-run` — Preview safe remediation commands and API calls without modifying anything.
@@ -135,35 +158,59 @@ python main.py [COMMAND] [OPTIONS]
 - `init-config`  
   Creates `config.yaml` from `config.example.yaml` if not already present.
 
+- `validate-config`  
+  Validates `config.yaml` syntax, Pydantic schema, types, and `${ENV_VAR}` interpolation.
+  - `--config`, `-c` `PATH` — Path to YAML config file (default: `config.yaml`).
+
 - `scan`  
-  Runs all enabled audit modules and writes the report(s).
+  Runs selected/enabled audit modules and writes the report(s).
   - `--config`, `-c` `PATH` — Path to YAML config file (default: `config.yaml`).
   - `--pdf` — Export a matching `.pdf` report alongside the `.html` report.
-  - `--json` — Export a machine-readable `.json` report alongside the `.html` report.
+  - `--json` — Export a machine-readable JSON v2.0 `.json` report alongside the `.html` report.
   - `--sarif` — Export a SARIF 2.1.0 `.sarif` report for GitHub Code Scanning.
-  - `--baseline` `PATH` — Compare scan results against a baseline JSON report to display drift.
+  - `--only` / `--skip` `KEYS` — Run or exclude specific scanner keys (`network,tls,http,docker,proxmox,host`).
+  - `--baseline` `TARGET` — Compare scan results against a baseline JSON path or `latest` from history.
+  - `--save-history` — Persist snapshot to SQLite history database (`general.history_db`).
+  - `--notify` / `--dry-run-notify` — Dispatch or preview configured webhook alerts.
   - `--output`, `-o` `PATH` — Override the `output_dir` defined in `config.yaml`.
   - `--fail-on` `SEVERITY` — Exit with code `2` if any unfixed finding meets or exceeds `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `INFO`.
 
+- `history`  
+  Lists past audit runs and score trends stored in SQLite.
+  - `--db` `PATH` — Path to SQLite history DB (default: `./reports/aegis_history.db`).
+  - `--limit`, `-n` `INT` — Number of runs to display (default: `10`).
+  - `--host` `HOSTNAME` — Filter runs by hostname.
+
 - `diff <BASELINE_JSON> <CURRENT_JSON>`  
-  Compares two JSON reports and lists newly introduced and resolved findings.
+  Compares two JSON reports (supports both v1.0 and v2.0 schemas) and lists newly introduced and resolved findings.
   - `--json-out` `PATH` — Write the structured drift comparison to a JSON file.
 
 ### Examples
 
 ```bash
+# Validate config.yaml and environment variable interpolation
+python main.py validate-config
+
 # Run scan with default config.yaml
 python main.py scan
 
-# Use a custom config file and export HTML, JSON, SARIF, and PDF
-python main.py scan --config prod.yaml --json --sarif --pdf
+# Use a custom config file, save history, compare with latest, and export all formats
+python main.py scan --config prod.yaml --json --sarif --pdf --save-history --baseline latest
 
-# Save reports to a specific directory and enforce a CI policy gate
-python main.py scan -o /tmp/aegis-reports --json --fail-on HIGH --non-interactive
+# Run only network & TLS checks and enforce a CI policy gate
+python main.py scan --only network,tls --json --fail-on HIGH --non-interactive
 
-# Compare two historical JSON reports for drift
-python main.py diff reports/aegis_report_old.json reports/aegis_report_new.json
+# View historical scores
+python main.py history --limit 10
 ```
+
+---
+
+## Migrating from v1.x to v2.0
+
+- **Strict Config Validation**: `config.yaml` is now validated via Pydantic (`extra="forbid"`). Remove any deprecated/unknown custom keys, and optionally replace plaintext secrets with `${ENV_VAR}` placeholders (e.g., `token_value: "${PROXMOX_TOKEN_VALUE}"`). Run `python main.py validate-config` to verify.
+- **JSON Schema `2.0`**: `--json` reports now use `schema_version: "2.0"` and include `compliance_summary`, `rule_id`, and `standards` on each finding. `main.py diff` and `--baseline` continue to support both v1.0 and v2.0 JSON files seamlessly.
+- **New Dependency**: `pydantic>=2.5.3` is now an explicit runtime dependency in `requirements.txt` (re-run `pip install -r requirements.txt` when upgrading).
 
 ---
 

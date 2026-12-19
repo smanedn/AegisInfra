@@ -83,3 +83,41 @@ def test_diff_report_files_and_cli_command(tmp_path: Path) -> None:
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["counts"] == {"new": 1, "resolved": 1, "unchanged": 0}
     assert written["score_delta"] == 33
+
+
+def test_diff_supports_v1_baseline_against_v2_current() -> None:
+    v1_baseline = {
+        "schema_version": "1.0",
+        "metadata": {"hostname": "legacy-host", "timestamp": "2026-01-01 00:00:00 UTC"},
+        "score": {"current": 90},
+        "findings": [
+            {"category": "Network", "target": "127.0.0.1:22", "title": "SSH Service Detected", "severity": "INFO"}
+        ],
+    }
+    v2_current = {
+        "schema_version": "2.0",
+        "metadata": {"hostname": "legacy-host", "timestamp": "2026-12-18 00:00:00 UTC"},
+        "score": {"current": 75},
+        "compliance_summary": {"OWASP-A02:2021": 1},
+        "findings": [
+            {
+                "category": "Network",
+                "target": "127.0.0.1:22",
+                "title": "SSH Service Detected",
+                "severity": "INFO",
+                "rule_id": "NET-010",
+            },
+            {
+                "category": "Host",
+                "target": "/etc/ssh/sshd_config",
+                "title": "SSH Permits Direct Root Login with Password",
+                "severity": "HIGH",
+                "rule_id": "HOST-002",
+            },
+        ],
+    }
+    drift = diff_reports(v1_baseline, v2_current)
+    assert drift.score_delta == -15
+    assert len(drift.unchanged_findings) == 1
+    assert len(drift.new_findings) == 1
+    assert drift.new_findings[0]["rule_id"] == "HOST-002"
